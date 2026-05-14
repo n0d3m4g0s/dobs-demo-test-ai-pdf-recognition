@@ -120,3 +120,65 @@ def test_attach_bboxes_finds_matching_word_line():
     result = attach_bboxes([tx], span)
     assert result[0].source_bbox is not None
     assert result[0].source_bbox.page == 2
+
+
+@pytest.mark.asyncio
+async def test_extract_statement_succeeds_first_try():
+    span = _span("...")
+
+    async def header_llm(prompt):
+        return Account(
+            bank="X", account_last4="0001",
+            period=Period(start=date(2025, 1, 1), end=date(2025, 1, 31)),
+        ), Summary(
+            beginning_balance=Decimal("500"), ending_balance=Decimal("560"),
+            deposits_total=Decimal("100"), deposits_count=1,
+            withdrawals_total=Decimal("40"), withdrawals_count=1,
+        )
+
+    async def window_llm(prompt):
+        return [
+            Transaction(date=date(2025, 1, 1), description="A",
+                        deposit=Decimal("100"), withdrawal=None),
+            Transaction(date=date(2025, 1, 2), description="B",
+                        deposit=None, withdrawal=Decimal("40")),
+        ]
+
+    from bse.extract_engine import extract_statement
+    stmt = await extract_statement(span, bank_config=None,
+                                   header_llm=header_llm, window_llm=window_llm)
+    assert stmt.reconciliation.ok is True
+    assert stmt.reconciliation.iterations == 0
+
+
+@pytest.mark.asyncio
+async def test_extract_statement_marks_unreconciled_after_retries():
+    span = _span("...")
+    bad_summary = Summary(
+        beginning_balance=Decimal("500"), ending_balance=Decimal("999"),
+        deposits_total=Decimal("100"), deposits_count=1,
+        withdrawals_total=Decimal("40"), withdrawals_count=1,
+    )
+
+    async def header_llm(prompt):
+        return Account(
+            bank="X", account_last4="0001",
+            period=Period(start=date(2025, 1, 1), end=date(2025, 1, 31)),
+        ), bad_summary
+
+    calls = 0
+
+    async def window_llm(prompt):
+        nonlocal calls
+        calls += 1
+        return [Transaction(date=date(2025, 1, 1), description="A",
+                            deposit=Decimal("100"), withdrawal=None)]
+
+    from bse.extract_engine import extract_statement
+    stmt = await extract_statement(span, bank_config=None,
+                                   header_llm=header_llm, window_llm=window_llm,
+                                   max_retries=2)
+    assert stmt.reconciliation.ok is False
+    assert stmt.reconciliation.iterations == 2
+    # window_llm called once initially + 2 retries = 3 times
+    assert calls == 3
