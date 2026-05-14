@@ -119,6 +119,12 @@ class Statement(BaseModel):
 
         Used when we have already exhausted retries and need to surface the
         imbalanced result with reconciliation.ok=False instead of raising.
+
+        WARNING: model_construct skips ALL Pydantic validation, including type
+        coercion and required-field checks. The caller must supply every field
+        on Statement (account, summary, transactions, reconciliation,
+        confidence) and pass them with the correct types; otherwise access
+        will raise AttributeError or downstream serialization will fail.
         """
         return cls.model_construct(**fields)
 
