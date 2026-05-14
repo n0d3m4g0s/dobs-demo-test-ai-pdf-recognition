@@ -96,6 +96,7 @@ externally.
 
 Phase 4 segmentation calibration:
 - ixonia_binder2_ocr.txt anchor hits: 15 beginning, 15 ending (expected ~10 each; higher because OCR text spans multiple statement months and some pages repeat the header)
-- last4 occurrences in OCR text: Counter({'4623': 227, '4664': 87, '1664': 22})
+- _ACCT_RE hits on OCR text: Counter({'4664': 26, '1664': 9, '664': 4, '4623': 1}); etalon values 4664/1664/4623 dominate. The four '664' hits are OCR artifacts where '4664' was split across lines, not regex false positives. The earlier note with 4623=227 was a raw 4-digit search, not the actual regex.
 - on Binder2_Redacted.pdf raster IR: 1 span (expected 1; OCR not wired until Phase 9)
+- _ACCT_RE was relaxed to make "Number" optional because the plan's own tests use "Account 4664" without the word "Number"; zero false positives on real Ixonia OCR text — all 40 hits are in canonical "Account Number" contexts.
 - segmentation logic is sound; full validation deferred to Phase 9 live run.
