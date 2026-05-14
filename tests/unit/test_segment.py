@@ -94,3 +94,42 @@ def test_segment_two_accounts_in_same_month():
     assert len(spans) == 2
     accounts = sorted(s.account_last4 for s in spans)
     assert accounts == ["4623", "4664"]
+
+
+import pytest
+
+
+@pytest.mark.asyncio
+async def test_segment_falls_back_to_llm_when_no_anchors():
+    doc = _doc([_page(1, "some random text with no markers")])
+    from bse.schemas import DetectedSpan, SegmentationResult
+
+    async def fake_llm(pages: list[Page]) -> SegmentationResult:
+        return SegmentationResult(
+            spans=[DetectedSpan(
+                page_start=1, page_end=1, account_last4="0000",
+                period_start=date(2025, 1, 1), period_end=date(2025, 1, 31),
+            )],
+            confidence=0.9,
+        )
+
+    from bse.segment import segment_bundle
+    spans = await segment_bundle(doc, llm_fallback=fake_llm)
+    assert len(spans) == 1
+    assert spans[0].detection_method == "llm_fallback"
+    assert spans[0].account_last4 == "0000"
+
+
+@pytest.mark.asyncio
+async def test_segment_skips_llm_when_anchors_succeed():
+    doc = _doc([_page(1, "Beginning Balance as of 04/01/2025 Account 4664 Page 1 of 1")])
+    called = []
+
+    async def fake_llm(pages):
+        called.append(True)
+        raise AssertionError("should not be called")
+
+    from bse.segment import segment_bundle
+    spans = await segment_bundle(doc, llm_fallback=fake_llm)
+    assert called == []
+    assert spans[0].detection_method == "anchor"

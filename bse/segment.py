@@ -127,3 +127,48 @@ def segment_by_anchors(doc: Document) -> list[StatementSpan]:
         current_pages.append(page)
     _flush()
     return spans
+
+
+from collections.abc import Awaitable, Callable
+
+from bse.schemas import DetectedSpan, SegmentationResult
+
+LLMSegFn = Callable[[list[Page]], Awaitable[SegmentationResult]]
+
+
+def _anchor_segmentation_is_suspect(doc: Document, spans: list[StatementSpan]) -> bool:
+    if not spans:
+        return True
+    # Anchor heuristics failed if no page contains any of our anchors at all.
+    has_any_anchor = any(
+        scan_page(p).beginning_balance_date or scan_page(p).page_index
+        for p in doc.pages
+    )
+    return not has_any_anchor
+
+
+async def segment_bundle(
+    doc: Document,
+    llm_fallback: LLMSegFn | None = None,
+) -> list[StatementSpan]:
+    """Public segmentation entry point. Anchor-first with optional LLM fallback."""
+    spans = segment_by_anchors(doc)
+    if spans and not _anchor_segmentation_is_suspect(doc, spans):
+        return spans
+    if llm_fallback is None:
+        # No fallback wired -- return whatever we have, even if it's one big span.
+        if not spans:
+            return [StatementSpan(pages=doc.pages, detection_method="anchor")]
+        return spans
+    result = await llm_fallback(doc.pages[:2])
+    out: list[StatementSpan] = []
+    for ds in result.spans:
+        page_slice = doc.pages[ds.page_start - 1: (ds.page_end or len(doc.pages))]
+        out.append(StatementSpan(
+            pages=page_slice,
+            account_last4=ds.account_last4,
+            period_start=ds.period_start,
+            period_end=ds.period_end,
+            detection_method="llm_fallback",
+        ))
+    return out
