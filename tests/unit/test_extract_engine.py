@@ -96,3 +96,27 @@ async def test_extract_transactions_calls_window_llm_and_merges():
     )
     assert call_count >= 1
     assert [t.description for t in txs] == ["PAYMENT", "DEPOSIT"]
+
+
+from bse.extract_engine import attach_bboxes
+from bse.schemas import BBox, WordBBox
+
+
+def test_attach_bboxes_finds_matching_word_line():
+    page = Page(
+        number=2,
+        text="Apr 01 PAYMENT 1809.28",
+        words=[
+            WordBBox(text="Apr", page=2, x=10, y=100, w=20, h=10),
+            WordBBox(text="01", page=2, x=35, y=100, w=15, h=10),
+            WordBBox(text="PAYMENT", page=2, x=55, y=100, w=70, h=10),
+            WordBBox(text="1809.28", page=2, x=200, y=100, w=50, h=10),
+        ],
+        source="text_layer", confidence=1.0,
+    )
+    span = StatementSpan(pages=[page])
+    tx = Transaction(date=date(2025, 4, 1), description="PAYMENT",
+                     deposit=Decimal("1809.28"), withdrawal=None)
+    result = attach_bboxes([tx], span)
+    assert result[0].source_bbox is not None
+    assert result[0].source_bbox.page == 2
