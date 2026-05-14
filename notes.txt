@@ -73,4 +73,21 @@
 ===
 
 Составить бэклог "хотелось бы сделать, но за рамками ТЗ"
-  
+
+===
+
+Phase 2 ingest calibration on data/Binder2_Redacted.pdf (Ixonia):
+- pages: 99
+- sources: text_layer=99, ocr=0, vision=0
+- worst page: page 1, entropy=0.000, words=0
+- threshold change: none (threshold kept at len>=30 and entropy<0.3)
+
+Note: All 99 pages return 0 words from PyMuPDF — Binder2_Redacted.pdf is
+a pure image scan with no embedded text layer. Every page fails
+_text_layer_is_good (0 < 30) and falls through to the "keep empty page"
+branch because no ocr_fn/vision_fn are wired in Phase 2. Source shows
+"text_layer=99" because that is the fallback label when no callbacks are
+available. Phase 3 will wire actual OCR/vision callbacks; once that is
+done, all 99 pages should be reclassified as "ocr" or "vision". The
+existing ixonia_binder2_ocr.txt confirms this PDF was already OCR-d
+externally.
