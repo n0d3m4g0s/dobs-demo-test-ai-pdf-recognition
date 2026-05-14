@@ -83,3 +83,15 @@ def test_ingest_falls_back_to_vision_when_ocr_returns_empty(empty_pdf_path: Path
     doc = ingest_document(empty_pdf_path, ocr_fn=empty_ocr, vision_fn=fake_vision)
     assert vision_calls == [1]
     assert doc.pages[0].source == "vision"
+
+
+def test_ingest_uses_cache_on_second_call(text_pdf_path: Path, tmp_path: Path):
+    cache_dir = tmp_path / "cache"
+    doc1 = ingest_document(text_pdf_path, ocr_fn=None, vision_fn=None,
+                           cache_dir=cache_dir)
+    # Mutate the underlying file? No — we just want a second call to be a hit.
+    doc2 = ingest_document(text_pdf_path, ocr_fn=None, vision_fn=None,
+                           cache_dir=cache_dir)
+    assert doc1.model_dump() == doc2.model_dump()
+    # Cache file should exist.
+    assert (cache_dir / f"{doc1.md5}.json").exists()

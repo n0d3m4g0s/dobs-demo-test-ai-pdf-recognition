@@ -5,6 +5,7 @@ extract_text_layer  — PyMuPDF, primary path.
 from __future__ import annotations
 
 import hashlib
+import json
 from collections.abc import Callable
 from pathlib import Path
 
@@ -79,6 +80,7 @@ def ingest_document(
     pdf_path: Path | str,
     ocr_fn: OCRFn | None = None,
     vision_fn: VisionFn | None = None,
+    cache_dir: Path | None = None,
 ) -> Document:
     """Run the L1 cascade on a PDF, producing a unified IR.
 
@@ -87,11 +89,16 @@ def ingest_document(
       2. Else call ocr_fn(pdf, page); accept if non-empty.
       3. Else call vision_fn(pdf, page) as last resort.
 
-    The callbacks are passed in (rather than imported) so the orchestrator
-    decides which OCR/vision client to use and tests can mock them cheaply.
+    Results are cached on disk by md5 when ``cache_dir`` is provided.
     """
     pdf_path = Path(pdf_path)
     md5 = hashlib.md5(pdf_path.read_bytes()).hexdigest()
+    cache_file: Path | None = None
+    if cache_dir is not None:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cache_file = cache_dir / f"{md5}.json"
+        if cache_file.exists():
+            return Document.model_validate_json(cache_file.read_text())
     text_pages = extract_text_layer(pdf_path)
     result: list[Page] = []
     for page in text_pages:
@@ -115,4 +122,7 @@ def ingest_document(
             continue
         # No fallback wired and text layer is bad: keep the empty page.
         result.append(page)
-    return Document(pages=result, md5=md5)
+    doc = Document(pages=result, md5=md5)
+    if cache_file is not None:
+        cache_file.write_text(doc.model_dump_json())
+    return doc
