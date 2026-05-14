@@ -87,3 +87,22 @@ def test_transaction_allows_optional_bbox_and_running_balance():
         redacted=False,
     )
     assert t.source_bbox.page == 1
+
+
+def test_statement_unvalidated_skips_reconcile_check():
+    # An imbalanced Statement should be constructable when we want to surface
+    # reconciliation.ok=False without throwing.
+    s = Statement.unvalidated(
+        account=Account(
+            bank="X", account_last4="0001",
+            period=Period(start=date(2025, 1, 1), end=date(2025, 1, 31)),
+        ),
+        summary=_make_summary("500", "999", "0", 0, "0", 0),
+        transactions=[],
+        reconciliation=Reconciliation(
+            ok=False, delta=Decimal("-499"), iterations=2, reason="exhausted retries"
+        ),
+        confidence=0.3,
+    )
+    assert s.reconciliation.ok is False
+    assert s.summary.ending_balance == Decimal("999")

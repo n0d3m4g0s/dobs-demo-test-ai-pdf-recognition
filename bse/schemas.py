@@ -112,3 +112,12 @@ class Statement(BaseModel):
                 f"expected ending {expected}, got {self.summary.ending_balance}"
             )
         return self
+
+    @classmethod
+    def unvalidated(cls, **fields) -> "Statement":
+        """Construct a Statement without running the reconciliation validator.
+
+        Used when we have already exhausted retries and need to surface the
+        imbalanced result with reconciliation.ok=False instead of raising.
+        """
+        return cls.model_construct(**fields)
