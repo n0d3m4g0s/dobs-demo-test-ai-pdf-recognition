@@ -11,7 +11,8 @@ from reportlab.pdfgen import canvas
 def text_pdf_path(tmp_path: Path) -> Path:
     """A 2-page PDF with selectable text — exercises the text-layer path.
 
-    Each page has >=30 words so _text_layer_is_good() returns True.
+    Each page extracts ~36 words (well above the 30-word threshold in
+    bse.ingest._text_layer_is_good) so the cascade keeps text_layer.
     """
     p = tmp_path / "text.pdf"
     c = canvas.Canvas(str(p))

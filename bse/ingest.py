@@ -5,7 +5,6 @@ extract_text_layer  — PyMuPDF, primary path.
 from __future__ import annotations
 
 import hashlib
-import json
 from collections.abc import Callable
 from pathlib import Path
 
@@ -73,6 +72,14 @@ VisionFn = Callable[[Path, int], tuple[str, list[WordBBox]]]
 
 
 def _text_layer_is_good(page: Page) -> bool:
+    """Decide whether to keep the text-layer extraction for this page.
+
+    Thresholds calibrated on real US bank statements:
+    - len(words) >= 30: pages with fewer are usually blank, image-only, or
+      pure-header pages that we'd rather route through OCR.
+    - entropy < 0.3: multi-column or fragmented PDFs where MuPDF interleaves
+      columns produce many y-back-jumps and score above this.
+    """
     return len(page.words) >= 30 and reading_order_entropy(page.words) < 0.3
 
 
@@ -122,6 +129,7 @@ def ingest_document(
             continue
         # No fallback wired and text layer is bad: keep the empty page.
         result.append(page)
+        continue
     doc = Document(pages=result, md5=md5)
     if cache_file is not None:
         cache_file.write_text(doc.model_dump_json())
