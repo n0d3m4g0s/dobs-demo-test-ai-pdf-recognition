@@ -60,3 +60,39 @@ def test_slide_windows_validates_overlap():
     import pytest
     with pytest.raises(ValueError):
         slide_windows(["a", "b"], window=5, overlap=5)
+
+
+from bse.extract_engine import extract_transactions
+from bse.schemas import Transaction
+
+
+@pytest.mark.asyncio
+async def test_extract_transactions_calls_window_llm_and_merges():
+    span = _span(
+        "MISCELLANEOUS DEBITS & CREDITS\n"
+        "Date Description Deposits Withdrawals Balance\n"
+        "Apr 01 PAYMENT 1809.28 598877.98\n"
+        "Apr 02 DEPOSIT 7075.60 605953.58\n"
+    )
+    call_count = 0
+
+    async def fake_window_llm(prompt: str):
+        nonlocal call_count
+        call_count += 1
+        return [
+            Transaction(
+                date=date(2025, 4, 1), description="PAYMENT",
+                deposit=Decimal("1809.28"), withdrawal=None,
+            ),
+            Transaction(
+                date=date(2025, 4, 2), description="DEPOSIT",
+                deposit=Decimal("7075.60"), withdrawal=None,
+            ),
+        ]
+
+    txs = await extract_transactions(
+        span, bank_config=None, window_llm=fake_window_llm,
+        window=30, overlap=4,
+    )
+    assert call_count >= 1
+    assert [t.description for t in txs] == ["PAYMENT", "DEPOSIT"]
