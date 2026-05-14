@@ -47,3 +47,19 @@ def extract_text_layer(pdf_path: Path | str) -> list[Page]:
     finally:
         doc.close()
     return pages
+
+
+def reading_order_entropy(words: list[WordBBox]) -> float:
+    """Fraction of y-coordinate back-jumps between consecutive words.
+
+    A page where PyMuPDF returns words in proper reading order has a low
+    score (close to 0). A multi-column layout where columns are interleaved
+    produces many back-jumps and a high score.
+    """
+    if len(words) < 2:
+        return 0.0
+    back_jumps = 0
+    for prev, curr in zip(words, words[1:]):
+        if curr.y < prev.y:
+            back_jumps += 1
+    return back_jumps / (len(words) - 1)
