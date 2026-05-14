@@ -2,13 +2,24 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import date, datetime
 
-from bse.schemas import Page
+from bse.schemas import (
+    DetectedSpan,
+    Document,
+    Page,
+    SegmentationResult,
+    StatementSpan,
+)
 
 _BEGIN_RE = re.compile(r"beginning balance as of\s+(\d{1,2}/\d{1,2}/\d{4})", re.IGNORECASE)
 _END_RE = re.compile(r"ending balance as of\s+(\d{1,2}/\d{1,2}/\d{4})", re.IGNORECASE)
-_ACCT_RE = re.compile(r"account(?:\s+number)?[:\s]*[*X]*(\d{3,4})", re.IGNORECASE)
+# Trailing \b prevents capturing the first 3-4 digits of a longer number
+# (e.g. an inline balance like "account 100000" — without \b this would
+# match "1000" as a phantom last4).
+_ACCT_RE = re.compile(r"account(?:\s+number)?[:\s]*[*X]*(\d{3,4})\b", re.IGNORECASE)
 _PAGE_OF_RE = re.compile(r"page\s+(\d+)\s+of\s+(\d+)", re.IGNORECASE)
 _PAGE_RE = re.compile(r"\bpage\s+(\d+)\b", re.IGNORECASE)
 
@@ -29,6 +40,11 @@ def find_account_last4(text: str) -> str | None:
 
 
 def find_page_marker(text: str) -> tuple[int, int | None] | None:
+    """Locate a "Page X of N" or "Page X" marker.
+
+    Returns (index, total) when both are present (Page X of N),
+    (index, None) when only "Page X" is found, or None on no match.
+    """
     m = _PAGE_OF_RE.search(text)
     if m:
         return int(m.group(1)), int(m.group(2))
@@ -36,9 +52,6 @@ def find_page_marker(text: str) -> tuple[int, int | None] | None:
     if m:
         return int(m.group(1)), None
     return None
-
-
-from dataclasses import dataclass
 
 
 @dataclass
@@ -72,9 +85,6 @@ def scan_page(page: Page) -> PageAnchors:
     return pa
 
 
-from bse.schemas import Document, StatementSpan
-
-
 def segment_by_anchors(doc: Document) -> list[StatementSpan]:
     """Group document pages into StatementSpans using anchor heuristics.
 
@@ -83,6 +93,8 @@ def segment_by_anchors(doc: Document) -> list[StatementSpan]:
       * "Page 1 of N" without a Beginning Balance for the current span.
 
     All pages until the next opener (exclusive) belong to the current span.
+    The account_last4 with the most digits wins within a span (4-digit
+    captures beat 3-digit OCR artifacts).
     """
     if not doc.pages:
         return []
@@ -129,34 +141,37 @@ def segment_by_anchors(doc: Document) -> list[StatementSpan]:
     return spans
 
 
-from collections.abc import Awaitable, Callable
-
-from bse.schemas import DetectedSpan, SegmentationResult
-
 LLMSegFn = Callable[[list[Page]], Awaitable[SegmentationResult]]
 
 
-def _anchor_segmentation_is_suspect(doc: Document, spans: list[StatementSpan]) -> bool:
-    if not spans:
-        return True
-    # Anchor heuristics failed if no page contains any of our anchors at all.
-    has_any_anchor = any(
-        scan_page(p).beginning_balance_date or scan_page(p).page_index
-        for p in doc.pages
-    )
-    return not has_any_anchor
+def _anchor_segmentation_is_suspect(doc: Document) -> bool:
+    """True when no page in the doc carries any segmentation anchor.
+
+    Called only after `segment_by_anchors` returned at least one span; the
+    case where it returned zero spans is handled separately by the caller.
+    """
+    for page in doc.pages:
+        anchors = scan_page(page)
+        if anchors.beginning_balance_date or anchors.page_index:
+            return False
+    return True
 
 
 async def segment_bundle(
     doc: Document,
     llm_fallback: LLMSegFn | None = None,
 ) -> list[StatementSpan]:
-    """Public segmentation entry point. Anchor-first with optional LLM fallback."""
+    """Public segmentation entry point. Anchor-first with optional LLM fallback.
+
+    The LLM callback, when invoked, receives at most the first 2 pages of the
+    document so the prompt stays small. Its response is mapped 1-1 to
+    StatementSpans, slicing the original document by page_start/page_end.
+    """
     spans = segment_by_anchors(doc)
-    if spans and not _anchor_segmentation_is_suspect(doc, spans):
+    if spans and not _anchor_segmentation_is_suspect(doc):
         return spans
     if llm_fallback is None:
-        # No fallback wired -- return whatever we have, even if it's one big span.
+        # No fallback wired — return whatever we have, even if it's one big span.
         if not spans:
             return [StatementSpan(pages=doc.pages, detection_method="anchor")]
         return spans
