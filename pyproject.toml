@@ -1,0 +1,44 @@
+[project]
+name = "bse"
+version = "0.1.0"
+description = "Bank Statement Extraction Agent (dobs.ai test task)"
+requires-python = ">=3.11"
+dependencies = [
+  "pymupdf>=1.24",
+  "pillow>=10.0",
+  "openai>=1.40",
+  "instructor>=1.7",
+  "pydantic>=2.7",
+  "pyyaml>=6.0",
+  "structlog>=24.1",
+  "tenacity>=8.2",
+  "pandas>=2.2",
+  "streamlit>=1.36",
+  "streamlit-pdf-viewer>=0.0.19",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.0",
+  "pytest-asyncio>=0.23",
+  "reportlab>=4.1",
+  "ruff>=0.5",
+]
+
+[project.scripts]
+bse = "bse.cli:main"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+markers = [
+  "live: real LLM API calls (run with --run-live)",
+]
+addopts = "-q"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
