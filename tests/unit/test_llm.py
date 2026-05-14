@@ -48,7 +48,7 @@ class _FakeInstructor:
 @pytest.mark.asyncio
 async def test_chat_structured_returns_model_and_usage():
     client = LLMClient(api_key="x", base_url="x")
-    client._instructor = _FakeInstructor()  # type: ignore[attr-defined]
+    client._instructor = _FakeInstructor()
     result, usage = await chat_structured(
         client,
         response_model=_Demo,

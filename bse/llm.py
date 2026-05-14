@@ -6,13 +6,19 @@ constructed by the orchestrator and passed to L2/L3/L4 helpers.
 """
 from __future__ import annotations
 
+import base64
 import os
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TypeVar
 
 import instructor
+import pymupdf
 from openai import AsyncOpenAI
 from pydantic import BaseModel
+
+from bse.schemas import WordBBox
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -24,6 +30,10 @@ class LLMClient:
     text_model: str = "glm-4.6"
     vision_model: str = "glm-4.6v"
     ocr_model: str = "glm-ocr"
+    # Escape hatch for tests: inject a fake Instructor client without going
+    # through the real network factory. Production code leaves this None and
+    # lets `chat_structured` call `structured()` lazily.
+    _instructor: instructor.AsyncInstructor | None = field(default=None, repr=False)
 
     @classmethod
     def from_env(cls) -> "LLMClient":
@@ -37,6 +47,12 @@ class LLMClient:
         return cls(api_key=api_key, base_url=base_url)
 
     def _raw(self) -> AsyncOpenAI:
+        """Construct a fresh AsyncOpenAI client.
+
+        Creates a new HTTP client (and underlying httpx pool) per call. For
+        high-concurrency paths consider sharing a single AsyncOpenAI instance
+        instead — the orchestrator can hold it as a field.
+        """
         return AsyncOpenAI(api_key=self.api_key, base_url=self.base_url)
 
     def structured(self) -> instructor.AsyncInstructor:
@@ -59,7 +75,9 @@ class Usage:
         return cls(input_tokens=inp, output_tokens=out, cost_usd=cost)
 
 
-# GLM-4.6 published pricing (USD per 1M tokens): adjust if z.ai changes them.
+# Pricing per 1M tokens (USD). GLM-4.6 values are the text-model rates from
+# z.ai's published prices; vision/ocr rates land here in Phase 9 once verified
+# against the live API. For now `chat_structured` is text-only and uses these.
 GLM_4_6_INPUT_USD = 0.30
 GLM_4_6_OUTPUT_USD = 0.90
 
@@ -77,7 +95,7 @@ async def chat_structured(
 
     Returns (parsed_response, usage). Cost is computed from token counts.
     """
-    inst = getattr(client, "_instructor", None) or client.structured()
+    inst = client._instructor if client._instructor is not None else client.structured()
     obj, raw = await inst.create_with_completion(
         model=model or client.text_model,
         messages=messages,
@@ -88,17 +106,13 @@ async def chat_structured(
     return obj, Usage.from_response(raw, GLM_4_6_INPUT_USD, GLM_4_6_OUTPUT_USD)
 
 
-import base64
-import re
-from pathlib import Path
-
-import pymupdf
-
-from bse.schemas import WordBBox
-
-
 def render_page_png(pdf_path: Path, page_number: int, dpi: int = 200) -> bytes:
-    """Render a single PDF page as PNG bytes."""
+    """Render a single PDF page as PNG bytes.
+
+    ``dpi`` defaults to 200, which is enough for full-page OCR. Pass a higher
+    value (e.g. 300) when cropping to a single transaction row for vision
+    reprocess — fine detail matters more there.
+    """
     doc = pymupdf.open(str(pdf_path))
     try:
         page = doc[page_number - 1]
@@ -114,6 +128,13 @@ _BBOX_RE = re.compile(
 
 
 def _parse_glm_ocr_output(content: str, page_number: int) -> tuple[str, list[WordBBox]]:
+    """Split GLM-OCR markup into plain text and WordBBox list.
+
+    Inter-marker characters (whatever GLM emits between boxes — spaces,
+    punctuation, occasional unboxed tokens) are kept in the plain-text string
+    intentionally so callers don't lose unstructured context. Only the
+    boxed-and-non-empty fragments become WordBBox entries.
+    """
     words: list[WordBBox] = []
     plain_parts: list[str] = []
     cursor = 0
