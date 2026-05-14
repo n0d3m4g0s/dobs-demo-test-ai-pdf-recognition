@@ -42,3 +42,47 @@ class LLMClient:
     def structured(self) -> instructor.AsyncInstructor:
         """Async Instructor client in tool-calling mode (most reliable on GLM)."""
         return instructor.from_openai(self._raw(), mode=instructor.Mode.TOOLS)
+
+
+@dataclass
+class Usage:
+    input_tokens: int
+    output_tokens: int
+    cost_usd: float
+
+    @classmethod
+    def from_response(cls, resp, input_price_per_1m: float, output_price_per_1m: float) -> "Usage":
+        u = resp.usage
+        inp = getattr(u, "prompt_tokens", 0) or 0
+        out = getattr(u, "completion_tokens", 0) or 0
+        cost = (inp * input_price_per_1m + out * output_price_per_1m) / 1_000_000
+        return cls(input_tokens=inp, output_tokens=out, cost_usd=cost)
+
+
+# GLM-4.6 published pricing (USD per 1M tokens): adjust if z.ai changes them.
+GLM_4_6_INPUT_USD = 0.30
+GLM_4_6_OUTPUT_USD = 0.90
+
+
+async def chat_structured(
+    client: LLMClient,
+    *,
+    response_model: type[T],
+    messages: list[dict],
+    model: str | None = None,
+    max_retries: int = 2,
+    extra: dict | None = None,
+) -> tuple[T, Usage]:
+    """Single structured chat completion with tool-calling JSON enforcement.
+
+    Returns (parsed_response, usage). Cost is computed from token counts.
+    """
+    inst = getattr(client, "_instructor", None) or client.structured()
+    obj, raw = await inst.create_with_completion(
+        model=model or client.text_model,
+        messages=messages,
+        response_model=response_model,
+        max_retries=max_retries,
+        **(extra or {}),
+    )
+    return obj, Usage.from_response(raw, GLM_4_6_INPUT_USD, GLM_4_6_OUTPUT_USD)
