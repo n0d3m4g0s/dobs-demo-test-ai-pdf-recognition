@@ -182,3 +182,31 @@ async def test_extract_statement_marks_unreconciled_after_retries():
     assert stmt.reconciliation.iterations == 2
     # window_llm called once initially + 2 retries = 3 times
     assert calls == 3
+
+
+from bse.extract_engine import find_first_balance_break
+
+
+def test_find_first_balance_break_returns_none_when_consistent():
+    txs = [
+        Transaction(date=date(2025, 1, 1), description="A",
+                    deposit=Decimal("100"), withdrawal=None,
+                    running_balance=Decimal("600")),
+        Transaction(date=date(2025, 1, 2), description="B",
+                    deposit=None, withdrawal=Decimal("40"),
+                    running_balance=Decimal("560")),
+    ]
+    assert find_first_balance_break(txs, opening=Decimal("500")) is None
+
+
+def test_find_first_balance_break_locates_break():
+    txs = [
+        Transaction(date=date(2025, 1, 1), description="A",
+                    deposit=Decimal("100"), withdrawal=None,
+                    running_balance=Decimal("600")),
+        Transaction(date=date(2025, 1, 2), description="B",
+                    deposit=Decimal("50"), withdrawal=None,
+                    running_balance=Decimal("700")),  # should be 650
+    ]
+    idx = find_first_balance_break(txs, opening=Decimal("500"))
+    assert idx == 1
