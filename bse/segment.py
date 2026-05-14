@@ -8,7 +8,7 @@ from bse.schemas import Page
 
 _BEGIN_RE = re.compile(r"beginning balance as of\s+(\d{1,2}/\d{1,2}/\d{4})", re.IGNORECASE)
 _END_RE = re.compile(r"ending balance as of\s+(\d{1,2}/\d{1,2}/\d{4})", re.IGNORECASE)
-_ACCT_RE = re.compile(r"account number[:\s]*[*X]*(\d{3,4})", re.IGNORECASE)
+_ACCT_RE = re.compile(r"account(?:\s+number)?[:\s]*[*X]*(\d{3,4})", re.IGNORECASE)
 _PAGE_OF_RE = re.compile(r"page\s+(\d+)\s+of\s+(\d+)", re.IGNORECASE)
 _PAGE_RE = re.compile(r"\bpage\s+(\d+)\b", re.IGNORECASE)
 
@@ -70,3 +70,60 @@ def scan_page(page: Page) -> PageAnchors:
     if (mark := find_page_marker(page.text)):
         pa.page_index, pa.page_total = mark
     return pa
+
+
+from bse.schemas import Document, StatementSpan
+
+
+def segment_by_anchors(doc: Document) -> list[StatementSpan]:
+    """Group document pages into StatementSpans using anchor heuristics.
+
+    A new span opens when a page contains either:
+      * "Beginning Balance as of <date>", or
+      * "Page 1 of N" without a Beginning Balance for the current span.
+
+    All pages until the next opener (exclusive) belong to the current span.
+    """
+    if not doc.pages:
+        return []
+
+    anchors = [scan_page(p) for p in doc.pages]
+    spans: list[StatementSpan] = []
+    current_pages: list[Page] = []
+    current_account: str | None = None
+    current_start: date | None = None
+    current_end: date | None = None
+
+    def _flush() -> None:
+        nonlocal current_pages, current_account, current_start, current_end
+        if not current_pages:
+            return
+        spans.append(StatementSpan(
+            pages=current_pages,
+            account_last4=current_account,
+            period_start=current_start,
+            period_end=current_end,
+            detection_method="anchor",
+        ))
+        current_pages = []
+        current_account = None
+        current_start = None
+        current_end = None
+
+    for page, anc in zip(doc.pages, anchors):
+        opens_new = (
+            anc.beginning_balance_date is not None
+            or (anc.page_index == 1 and current_pages)
+        )
+        if opens_new:
+            _flush()
+            current_start = anc.beginning_balance_date
+        if anc.account_last4 and (
+            current_account is None or len(anc.account_last4) > len(current_account)
+        ):
+            current_account = anc.account_last4
+        if anc.ending_balance_date:
+            current_end = anc.ending_balance_date
+        current_pages.append(page)
+    _flush()
+    return spans

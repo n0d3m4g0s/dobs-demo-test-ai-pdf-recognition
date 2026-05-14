@@ -49,3 +49,48 @@ def test_scan_page_partial():
     a = scan_page(p)
     assert a.beginning_balance_date is None
     assert a.is_first_page is False
+
+
+from bse.schemas import Document
+from bse.segment import segment_by_anchors
+
+
+def _doc(pages: list[Page]) -> Document:
+    return Document(pages=pages, md5="x")
+
+
+def test_segment_single_statement():
+    doc = _doc([
+        _page(1, "Beginning Balance as of 04/01/2025 Account Number 4664 Page 1 of 2"),
+        _page(2, "Ending Balance as of 04/30/2025 Page 2 of 2"),
+    ])
+    spans = segment_by_anchors(doc)
+    assert len(spans) == 1
+    assert spans[0].account_last4 == "4664"
+    assert spans[0].period_start == date(2025, 4, 1)
+    assert spans[0].period_end == date(2025, 4, 30)
+    assert [p.number for p in spans[0].pages] == [1, 2]
+
+
+def test_segment_bundle_two_statements():
+    doc = _doc([
+        _page(1, "Beginning Balance as of 04/01/2025 Account 4664 Page 1 of 2"),
+        _page(2, "Ending Balance as of 04/30/2025 Page 2 of 2"),
+        _page(3, "Beginning Balance as of 05/01/2025 Account 4664 Page 1 of 2"),
+        _page(4, "Ending Balance as of 05/31/2025 Page 2 of 2"),
+    ])
+    spans = segment_by_anchors(doc)
+    assert len(spans) == 2
+    assert spans[0].period_start == date(2025, 4, 1)
+    assert spans[1].period_start == date(2025, 5, 1)
+
+
+def test_segment_two_accounts_in_same_month():
+    doc = _doc([
+        _page(1, "Beginning Balance as of 09/01/2024 Account 4664 Page 1 of 1"),
+        _page(2, "Beginning Balance as of 09/01/2024 Account 4623 Page 1 of 1"),
+    ])
+    spans = segment_by_anchors(doc)
+    assert len(spans) == 2
+    accounts = sorted(s.account_last4 for s in spans)
+    assert accounts == ["4623", "4664"]
