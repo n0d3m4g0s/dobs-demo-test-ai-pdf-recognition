@@ -86,3 +86,86 @@ async def chat_structured(
         **(extra or {}),
     )
     return obj, Usage.from_response(raw, GLM_4_6_INPUT_USD, GLM_4_6_OUTPUT_USD)
+
+
+import base64
+import re
+from pathlib import Path
+
+import pymupdf
+
+from bse.schemas import WordBBox
+
+
+def render_page_png(pdf_path: Path, page_number: int, dpi: int = 200) -> bytes:
+    """Render a single PDF page as PNG bytes."""
+    doc = pymupdf.open(str(pdf_path))
+    try:
+        page = doc[page_number - 1]
+        pix = page.get_pixmap(dpi=dpi)
+        return pix.tobytes("png")
+    finally:
+        doc.close()
+
+
+_BBOX_RE = re.compile(
+    r"<\|begin_of_box\|>\((\d+),(\d+),(\d+),(\d+)\)([^<]*)<\|end_of_box\|>"
+)
+
+
+def _parse_glm_ocr_output(content: str, page_number: int) -> tuple[str, list[WordBBox]]:
+    words: list[WordBBox] = []
+    plain_parts: list[str] = []
+    cursor = 0
+    for m in _BBOX_RE.finditer(content):
+        plain_parts.append(content[cursor:m.start()])
+        x, y, x1, y1 = (float(v) for v in m.group(1, 2, 3, 4))
+        text = m.group(5).strip()
+        if text:
+            words.append(WordBBox(text=text, page=page_number,
+                                  x=x, y=y, w=x1 - x, h=y1 - y))
+            plain_parts.append(text + " ")
+        cursor = m.end()
+    plain_parts.append(content[cursor:])
+    return ("".join(plain_parts).strip(), words)
+
+
+async def ocr_page_via_api(
+    client: LLMClient, pdf_path: Path, page_number: int
+) -> tuple[str, list[WordBBox]]:
+    """OCR a single page using Z.ai GLM-OCR via vision API."""
+    png = render_page_png(pdf_path, page_number)
+    data_url = f"data:image/png;base64,{base64.b64encode(png).decode()}"
+    raw = client._raw()
+    resp = await raw.chat.completions.create(
+        model=client.ocr_model,
+        messages=[
+            {"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": data_url}},
+                {"type": "text",
+                 "text": "Transcribe this page using GLM-OCR bbox markup."},
+            ]},
+        ],
+    )
+    content = resp.choices[0].message.content or ""
+    return _parse_glm_ocr_output(content, page_number)
+
+
+async def vision_page_via_api(
+    client: LLMClient, pdf_path: Path, page_number: int
+) -> tuple[str, list[WordBBox]]:
+    """Last-resort vision-LLM transcription. Returns text only, no bboxes."""
+    png = render_page_png(pdf_path, page_number)
+    data_url = f"data:image/png;base64,{base64.b64encode(png).decode()}"
+    raw = client._raw()
+    resp = await raw.chat.completions.create(
+        model=client.vision_model,
+        messages=[
+            {"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": data_url}},
+                {"type": "text",
+                 "text": "Transcribe the page verbatim, preserving column order."},
+            ]},
+        ],
+    )
+    return (resp.choices[0].message.content or "", [])
