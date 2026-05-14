@@ -5,6 +5,10 @@ from bse.schemas import (
     Account, BBox, Document, Page, Period, Reconciliation, Statement, Summary,
     Transaction, WordBBox,
 )
+from bse.schemas import (
+    BankConfig, BankConfigCandidate, DetectedSpan, ExtractionResult,
+    SegmentationResult, StatementSpan,
+)
 import pytest
 
 
@@ -106,3 +110,53 @@ def test_statement_unvalidated_skips_reconcile_check():
     )
     assert s.reconciliation.ok is False
     assert s.summary.ending_balance == Decimal("999")
+
+
+def test_statement_span_minimal():
+    page = Page(number=1, text="", words=[], source="text_layer", confidence=1.0)
+    span = StatementSpan(
+        pages=[page],
+        account_last4="4664",
+        period_start=date(2025, 4, 1),
+        period_end=date(2025, 4, 30),
+        bank_name="Ixonia Bank",
+        detection_method="anchor",
+    )
+    assert span.detection_method == "anchor"
+
+
+def test_bank_config_loads_from_dict():
+    cfg = BankConfig.model_validate({
+        "name": "Ixonia Bank",
+        "aliases": ["Ixonia"],
+        "detection": {"required_tokens": ["Ixonia Bank"], "account_format": "XXXXXX####"},
+        "period": {"date_format": "%m/%d/%Y",
+                   "period_anchors": {"start": "Beginning Balance as of",
+                                      "end": "Ending Balance as of"}},
+        "table": {
+            "section_anchors": {"transactions": ["MISCELLANEOUS DEBITS & CREDITS"]},
+            "columns": {"date": ["Date"], "description": ["Description"],
+                        "deposit": ["Deposits"], "withdrawal": ["Withdrawals"],
+                        "balance": ["Balance"]},
+            "date_in_description": False,
+        },
+        "currency": {"default": "USD", "symbol": "$"},
+    })
+    assert cfg.name == "Ixonia Bank"
+
+
+def test_extraction_result_round_trip():
+    page = Page(number=1, text="", words=[], source="text_layer", confidence=1.0)
+    stmt = _stmt(
+        [_t("2025-01-01", "100", None), _t("2025-01-02", None, "40")],
+        _make_summary("500", "560", "100", 1, "40", 1),
+    )
+    er = ExtractionResult(
+        statements=[stmt],
+        bundle=False,
+        document_md5="abc",
+        total_pages=1,
+        total_extraction_seconds=1.0,
+        total_cost_usd=0.01,
+    )
+    assert er.bundle is False

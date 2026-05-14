@@ -121,3 +121,98 @@ class Statement(BaseModel):
         imbalanced result with reconciliation.ok=False instead of raising.
         """
         return cls.model_construct(**fields)
+
+
+# --- Segmentation ------------------------------------------------------------
+
+class StatementSpan(BaseModel):
+    pages: list[Page]
+    account_last4: str | None = None
+    period_start: date | None = None
+    period_end: date | None = None
+    bank_name: str | None = None
+    detection_method: Literal["anchor", "llm_fallback"] = "anchor"
+
+
+class DetectedSpan(BaseModel):
+    page_start: int
+    page_end: int | None = None
+    account_last4: str | None = None
+    period_start: date | None = None
+    period_end: date | None = None
+
+
+class SegmentationResult(BaseModel):
+    spans: list[DetectedSpan]
+    confidence: float
+    reasoning: str | None = None
+
+
+# --- Bank config -------------------------------------------------------------
+
+class _Detection(BaseModel):
+    required_tokens: list[str]
+    account_format: str | None = None
+
+
+class _PeriodCfg(BaseModel):
+    date_format: str
+    period_anchors: dict[str, str]
+
+
+class _Columns(BaseModel):
+    date: list[str]
+    description: list[str]
+    deposit: list[str]
+    withdrawal: list[str]
+    balance: list[str] = Field(default_factory=list)
+
+
+class _TableCfg(BaseModel):
+    section_anchors: dict[str, list[str]]
+    columns: _Columns
+    date_in_description: bool = False
+
+
+class _CurrencyCfg(BaseModel):
+    default: str = "USD"
+    symbol: str = "$"
+
+
+class _QuirksCfg(BaseModel):
+    redaction_token: str | None = None
+    trailing_total_line: bool = False
+
+
+class BankConfig(BaseModel):
+    name: str
+    aliases: list[str] = Field(default_factory=list)
+    detection: _Detection
+    period: _PeriodCfg
+    table: _TableCfg
+    currency: _CurrencyCfg = Field(default_factory=_CurrencyCfg)
+    quirks: _QuirksCfg = Field(default_factory=_QuirksCfg)
+    auto_discovered: bool = False
+    generated_at: str | None = None
+
+
+class BankConfigCandidate(BaseModel):
+    name: str
+    aliases: list[str] = Field(default_factory=list)
+    period_anchors: dict[str, str]
+    date_format: str
+    section_anchors: dict[str, list[str]]
+    columns: dict[str, list[str]]
+    currency_symbol: str = "$"
+    confidence: dict[str, float] = Field(default_factory=dict)
+
+
+# --- Top-level result --------------------------------------------------------
+
+class ExtractionResult(BaseModel):
+    statements: list[Statement]
+    bundle: bool
+    document_md5: str
+    total_pages: int
+    total_extraction_seconds: float
+    total_cost_usd: float = 0.0
