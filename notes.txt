@@ -91,3 +91,11 @@ available. Phase 3 will wire actual OCR/vision callbacks; once that is
 done, all 99 pages should be reclassified as "ocr" or "vision". The
 existing ixonia_binder2_ocr.txt confirms this PDF was already OCR-d
 externally.
+
+===
+
+Phase 4 segmentation calibration:
+- ixonia_binder2_ocr.txt anchor hits: 15 beginning, 15 ending (expected ~10 each; higher because OCR text spans multiple statement months and some pages repeat the header)
+- last4 occurrences in OCR text: Counter({'4623': 227, '4664': 87, '1664': 22})
+- on Binder2_Redacted.pdf raster IR: 1 span (expected 1; OCR not wired until Phase 9)
+- segmentation logic is sound; full validation deferred to Phase 9 live run.
