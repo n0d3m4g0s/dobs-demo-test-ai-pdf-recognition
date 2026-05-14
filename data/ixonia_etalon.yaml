@@ -1,0 +1,133 @@
+- statement_id: 1
+  pdf: data/Binder2_Redacted.pdf
+  period_start: 2025-04-01
+  period_end: 2025-04-30
+  account_last4: "1664"
+  bank: "Ixonia Bank"
+  summary:
+    beginning_balance: 597068.70
+    ending_balance: 509121.59
+    deposits_total: 1214254.05
+    deposits_count: 81
+    withdrawals_total: 1302201.16
+    withdrawals_count: 111
+  total_transactions: 192
+
+- statement_id: 2
+  pdf: data/Binder2_Redacted.pdf
+  period_start: 2025-05-01
+  period_end: 2025-05-31
+  account_last4: "1664"
+  bank: "Ixonia Bank"
+  summary:
+    beginning_balance: 509121.59
+    ending_balance: 164340.35
+    deposits_total: 926416.11
+    deposits_count: 95
+    withdrawals_total: 1271197.35
+    withdrawals_count: 142
+  total_transactions: 237
+
+- statement_id: 3
+  pdf: data/Binder2_Redacted.pdf
+  period_start: 2024-06-01
+  period_end: 2024-06-30
+  account_last4: "1664"
+  bank: "Ixonia Bank"
+  summary:
+    deposits_total: 1050851.95
+    deposits_count: 63
+    withdrawals_total: 1158172.87
+    withdrawals_count: 99
+  total_transactions: 162
+
+- statement_id: 4
+  pdf: data/Binder2_Redacted.pdf
+  period_start: 2024-07-01
+  period_end: 2024-07-31
+  account_last4: "4664"
+  bank: "Ixonia Bank"
+  summary:
+    deposits_total: 848578.92
+    deposits_count: 84
+    withdrawals_total: 901281.55
+    withdrawals_count: 82
+  total_transactions: 166
+
+- statement_id: 5
+  pdf: data/Binder2_Redacted.pdf
+  period_start: 2024-08-01
+  period_end: 2024-08-31
+  account_last4: "4664"
+  bank: "Ixonia Bank"
+  summary:
+    deposits_total: 1178227.39
+    deposits_count: 83
+    withdrawals_total: 939801.97
+    withdrawals_count: 88
+  total_transactions: 171
+
+- statement_id: 6
+  pdf: data/Binder2_Redacted.pdf
+  period_start: 2024-09-01
+  period_end: 2024-09-30
+  account_last4: "4664"
+  bank: "Ixonia Bank"
+  summary:
+    deposits_total: 1085703.81
+    deposits_count: 71
+    withdrawals_total: 1143851.49
+    withdrawals_count: 118
+  total_transactions: 189
+
+- statement_id: 7
+  pdf: data/Binder2_Redacted.pdf
+  period_start: 2024-09-01
+  period_end: 2024-09-30
+  account_last4: "4623"
+  bank: "Ixonia Bank"
+  summary:
+    deposits_total: 336565.07
+    deposits_count: 13
+    withdrawals_total: 336565.07
+    withdrawals_count: 35
+  total_transactions: 48
+
+- statement_id: 8
+  pdf: data/Binder2_Redacted.pdf
+  period_start: 2024-10-01
+  period_end: 2024-10-31
+  account_last4: "4664"
+  bank: "Ixonia Bank"
+  summary:
+    deposits_total: 1187061.65
+    deposits_count: 83
+    withdrawals_total: 1168104.30
+    withdrawals_count: 96
+  total_transactions: 179
+
+- statement_id: 9
+  pdf: data/Binder2_Redacted.pdf
+  period_start: 2024-11-01
+  period_end: 2024-11-30
+  account_last4: "4664"
+  bank: "Ixonia Bank"
+  summary:
+    deposits_total: 847969.53
+    deposits_count: 75
+    withdrawals_total: 1137901.02
+    withdrawals_count: 120
+  total_transactions: 195
+
+- statement_id: 10
+  pdf: data/Binder2_Redacted.pdf
+  period_start: 2024-12-01
+  period_end: 2024-12-31
+  account_last4: "4664"
+  bank: "Ixonia Bank"
+  summary:
+    deposits_total: 1223865.12
+    deposits_count: 67
+    withdrawals_total: 835110.45
+    withdrawals_count: 65
+  total_transactions: 132
