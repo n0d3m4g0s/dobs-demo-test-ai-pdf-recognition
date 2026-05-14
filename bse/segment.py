@@ -36,3 +36,37 @@ def find_page_marker(text: str) -> tuple[int, int | None] | None:
     if m:
         return int(m.group(1)), None
     return None
+
+
+from dataclasses import dataclass
+
+
+@dataclass
+class PageAnchors:
+    page_number: int
+    beginning_balance_date: date | None = None
+    ending_balance_date: date | None = None
+    account_last4: str | None = None
+    page_index: int | None = None         # the "X" in "Page X of N", 1-indexed
+    page_total: int | None = None          # the "N" in "Page X of N"
+
+    @property
+    def is_first_page(self) -> bool:
+        return (self.beginning_balance_date is not None) or (self.page_index == 1)
+
+
+def _parse_us_date(s: str) -> date:
+    return datetime.strptime(s, "%m/%d/%Y").date()
+
+
+def scan_page(page: Page) -> PageAnchors:
+    pa = PageAnchors(page_number=page.number)
+    if (bb := find_beginning_balance(page.text)):
+        pa.beginning_balance_date = _parse_us_date(bb)
+    if (eb := find_ending_balance(page.text)):
+        pa.ending_balance_date = _parse_us_date(eb)
+    if (acct := find_account_last4(page.text)):
+        pa.account_last4 = acct
+    if (mark := find_page_marker(page.text)):
+        pa.page_index, pa.page_total = mark
+    return pa
