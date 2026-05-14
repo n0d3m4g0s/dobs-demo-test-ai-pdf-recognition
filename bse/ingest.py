@@ -4,11 +4,13 @@ extract_text_layer  — PyMuPDF, primary path.
 """
 from __future__ import annotations
 
+import hashlib
+from collections.abc import Callable
 from pathlib import Path
 
 import pymupdf
 
-from bse.schemas import Page, WordBBox
+from bse.schemas import Document, Page, WordBBox
 
 
 def extract_text_layer(pdf_path: Path | str) -> list[Page]:
@@ -63,3 +65,54 @@ def reading_order_entropy(words: list[WordBBox]) -> float:
         if curr.y < prev.y:
             back_jumps += 1
     return back_jumps / (len(words) - 1)
+
+
+OCRFn = Callable[[Path, int], tuple[str, list[WordBBox]]]
+VisionFn = Callable[[Path, int], tuple[str, list[WordBBox]]]
+
+
+def _text_layer_is_good(page: Page) -> bool:
+    return len(page.words) >= 30 and reading_order_entropy(page.words) < 0.3
+
+
+def ingest_document(
+    pdf_path: Path | str,
+    ocr_fn: OCRFn | None = None,
+    vision_fn: VisionFn | None = None,
+) -> Document:
+    """Run the L1 cascade on a PDF, producing a unified IR.
+
+    For each page:
+      1. Try PyMuPDF text layer; accept if >=30 words and entropy < 0.3.
+      2. Else call ocr_fn(pdf, page); accept if non-empty.
+      3. Else call vision_fn(pdf, page) as last resort.
+
+    The callbacks are passed in (rather than imported) so the orchestrator
+    decides which OCR/vision client to use and tests can mock them cheaply.
+    """
+    pdf_path = Path(pdf_path)
+    md5 = hashlib.md5(pdf_path.read_bytes()).hexdigest()
+    text_pages = extract_text_layer(pdf_path)
+    result: list[Page] = []
+    for page in text_pages:
+        if _text_layer_is_good(page):
+            result.append(page)
+            continue
+        if ocr_fn is not None:
+            text, words = ocr_fn(pdf_path, page.number)
+            if text.strip():
+                result.append(Page(
+                    number=page.number, text=text, words=words,
+                    source="ocr", confidence=0.85,
+                ))
+                continue
+        if vision_fn is not None:
+            text, words = vision_fn(pdf_path, page.number)
+            result.append(Page(
+                number=page.number, text=text, words=words,
+                source="vision", confidence=0.70,
+            ))
+            continue
+        # No fallback wired and text layer is bad: keep the empty page.
+        result.append(page)
+    return Document(pages=result, md5=md5)

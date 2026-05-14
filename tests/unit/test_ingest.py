@@ -42,3 +42,44 @@ def test_entropy_high_for_shuffled_words():
 
 def test_entropy_empty_words_returns_zero():
     assert reading_order_entropy([]) == 0.0
+
+
+import hashlib
+
+from bse.ingest import ingest_document
+from bse.schemas import Document
+
+
+def test_ingest_uses_text_layer_when_quality_is_good(text_pdf_path: Path):
+    doc = ingest_document(text_pdf_path, ocr_fn=None, vision_fn=None)
+    assert isinstance(doc, Document)
+    assert all(p.source == "text_layer" for p in doc.pages)
+    assert doc.md5 == hashlib.md5(text_pdf_path.read_bytes()).hexdigest()
+
+
+def test_ingest_falls_back_to_ocr_when_text_layer_empty(empty_pdf_path: Path):
+    calls: list[int] = []
+
+    def fake_ocr(pdf_path: Path, page_number: int) -> tuple[str, list]:
+        calls.append(page_number)
+        return ("OCR-derived text", [])
+
+    doc = ingest_document(empty_pdf_path, ocr_fn=fake_ocr, vision_fn=None)
+    assert calls == [1]
+    assert doc.pages[0].source == "ocr"
+    assert doc.pages[0].text == "OCR-derived text"
+
+
+def test_ingest_falls_back_to_vision_when_ocr_returns_empty(empty_pdf_path: Path):
+    def empty_ocr(pdf_path: Path, page_number: int) -> tuple[str, list]:
+        return ("", [])
+
+    vision_calls: list[int] = []
+
+    def fake_vision(pdf_path: Path, page_number: int) -> tuple[str, list]:
+        vision_calls.append(page_number)
+        return ("vision text", [])
+
+    doc = ingest_document(empty_pdf_path, ocr_fn=empty_ocr, vision_fn=fake_vision)
+    assert vision_calls == [1]
+    assert doc.pages[0].source == "vision"
