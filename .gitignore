@@ -32,3 +32,8 @@ eval_reports/
 
 # Autodiscovered bank configs (optional commit by hand)
 configs/banks/_autodiscovered/
+
+# Sample data (kept local, too large for git)
+data/*.pdf
+data/*.txt
+!data/.gitkeep
