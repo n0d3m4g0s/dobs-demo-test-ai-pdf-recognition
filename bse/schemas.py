@@ -38,3 +38,77 @@ class Page(BaseModel):
 class Document(BaseModel):
     pages: list[Page]
     md5: str
+
+
+# --- Domain ------------------------------------------------------------------
+
+class Period(BaseModel):
+    start: date
+    end: date
+
+
+class Account(BaseModel):
+    bank: str | None = None
+    account_last4: str | None = None
+    period: Period
+
+
+class Summary(BaseModel):
+    beginning_balance: Decimal
+    ending_balance: Decimal
+    deposits_total: Decimal
+    deposits_count: int
+    withdrawals_total: Decimal
+    withdrawals_count: int
+
+
+class BBox(BaseModel):
+    page: int
+    x: float
+    y: float
+    w: float
+    h: float
+
+
+class Transaction(BaseModel):
+    date: date
+    description: str
+    deposit: Decimal | None = None
+    withdrawal: Decimal | None = None
+    running_balance: Decimal | None = None
+    source_bbox: BBox | None = None
+    redacted: bool = False
+
+
+class Reconciliation(BaseModel):
+    ok: bool
+    delta: Decimal
+    iterations: int
+    reason: str | None = None
+
+
+class Statement(BaseModel):
+    account: Account
+    summary: Summary
+    transactions: list[Transaction]
+    reconciliation: Reconciliation
+    confidence: float = 1.0
+
+    @model_validator(mode="after")
+    def _reconcile(self) -> Self:
+        deposits = sum(
+            (t.deposit for t in self.transactions if t.deposit is not None),
+            Decimal(0),
+        )
+        withdrawals = sum(
+            (t.withdrawal for t in self.transactions if t.withdrawal is not None),
+            Decimal(0),
+        )
+        expected = self.summary.beginning_balance + deposits - withdrawals
+        delta = self.summary.ending_balance - expected
+        if abs(delta) > Decimal("0.01"):
+            raise ValueError(
+                f"Balance equation off by {delta}; "
+                f"expected ending {expected}, got {self.summary.ending_balance}"
+            )
+        return self
