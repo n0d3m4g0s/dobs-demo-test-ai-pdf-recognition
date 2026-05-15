@@ -3,10 +3,16 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
+import re
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from decimal import Decimal
+from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
 from typing import Protocol
+
+from bs4 import BeautifulSoup
 
 from bse.schemas import (
     Account,
@@ -20,6 +26,8 @@ from bse.schemas import (
     Transaction,
     WordBBox,
 )
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -103,6 +111,164 @@ def _txn_signature(t: Transaction) -> str:
     desc_hash = hashlib.md5(t.description.encode()).hexdigest()[:8]
     amt = t.deposit if t.deposit is not None else (t.withdrawal or 0)
     return f"{t.date.isoformat()}|{amt}|{desc_hash}"
+
+
+# ---- Direct HTML-table extraction (fast path) -------------------------------
+#
+# When OCR (e.g. GLM-OCR via Z.ai layout_parsing) returns the transactions
+# section as a <table> already split into <td> cells, we can read each row
+# deterministically — no LLM call needed for the bulk of transactions. This
+# avoids the slow / unreliable SLIDE map-reduce path on 100+ row tables.
+# We only fall back to LLM if no parseable table is found in the span.
+
+_AMOUNT_RE = re.compile(r"[^0-9.\-]")
+_MONTH_DATE_RE = re.compile(
+    r"^(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+(\d{1,2})$",
+    re.IGNORECASE,
+)
+_ISO_DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
+_US_DATE_RE = re.compile(r"^(\d{1,2})/(\d{1,2})/(\d{2,4})$")
+
+_MONTH_MAP = {
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+    "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+}
+
+
+def _parse_amount(cell: str) -> Decimal | None:
+    """Parse '1,809.28' / '$1,809.28' / '(20.50)' / '' into Decimal."""
+    s = (cell or "").strip()
+    if not s:
+        return None
+    # Parenthesis-negative convention (accountant minus).
+    negative = s.startswith("(") and s.endswith(")")
+    if negative:
+        s = s[1:-1]
+    clean = _AMOUNT_RE.sub("", s)
+    if not clean or clean in ("-", "."):
+        return None
+    try:
+        v = Decimal(clean)
+    except (InvalidOperation, ValueError):
+        return None
+    return -v if negative else v
+
+
+def _parse_date(cell: str, year_hint: int | None) -> date | None:
+    """Parse 'Apr 01' / '04/01/2025' / '2025-04-01' / ''.
+
+    For month-day forms (no year), use year_hint (typically span.period_start.year).
+    """
+    s = (cell or "").strip().rstrip(",.")
+    if not s:
+        return None
+    if (m := _ISO_DATE_RE.match(s)):
+        return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    if (m := _US_DATE_RE.match(s)):
+        mon, day, yr = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if yr < 100:
+            yr += 2000
+        try:
+            return date(yr, mon, day)
+        except ValueError:
+            return None
+    if (m := _MONTH_DATE_RE.match(s)):
+        month = _MONTH_MAP[m.group(1).lower()[:3]]
+        day = int(m.group(2))
+        year = year_hint or datetime.now().year
+        try:
+            return date(year, month, day)
+        except ValueError:
+            return None
+    return None
+
+
+def _find_html_tables(span_text: str) -> list[str]:
+    """Return all <table>...</table> fragments embedded in the span text."""
+    return re.findall(r"<table\b[^>]*>.*?</table>", span_text, re.DOTALL | re.IGNORECASE)
+
+
+def _is_transactions_table(table_html: str) -> bool:
+    """Heuristic: a transactions table has at least 3 of the column tokens we
+    expect (date / description / deposit / withdrawal / balance / amount).
+    """
+    soup = BeautifulSoup(table_html, "lxml")
+    headers = " ".join(th.get_text(" ", strip=True).lower() for th in soup.find_all("th"))
+    if not headers:
+        # No <thead>: peek first row as header candidate.
+        first_row = soup.find("tr")
+        if first_row:
+            headers = first_row.get_text(" ", strip=True).lower()
+    tokens = ("date", "description", "deposit", "withdrawal", "balance", "amount", "credit", "debit")
+    return sum(1 for t in tokens if t in headers) >= 3
+
+
+def _parse_transactions_table(
+    table_html: str, year_hint: int | None,
+) -> list[Transaction]:
+    """Pull transactions out of one OCR-emitted <table>.
+
+    Assumes the canonical column order Date | Description | Deposits |
+    Withdrawals | Balance (Ixonia layout). For other banks the order may
+    differ — the LLM SLIDE fallback handles those. Rows missing a valid
+    date are skipped (header rows, "BEGINNING BALANCE" sentinel rows etc.).
+    """
+    soup = BeautifulSoup(table_html, "lxml")
+    out: list[Transaction] = []
+    for tr in soup.find_all("tr"):
+        cells = [td.get_text(" ", strip=True) for td in tr.find_all(["td", "th"])]
+        if len(cells) < 4:
+            continue
+        # Pad cells to 5 (date, desc, dep, wd, bal).
+        cells = (cells + [""] * 5)[:5]
+        dt = _parse_date(cells[0], year_hint)
+        if dt is None:
+            continue
+        desc = cells[1] or ""
+        deposit = _parse_amount(cells[2])
+        withdrawal = _parse_amount(cells[3])
+        running = _parse_amount(cells[4])
+        # Some rows are pure-balance lines (Beginning/Ending balance) with no
+        # deposit AND no withdrawal — those don't belong as transactions.
+        if deposit is None and withdrawal is None and running is not None:
+            continue
+        out.append(Transaction(
+            date=dt, description=desc.strip(),
+            deposit=deposit, withdrawal=withdrawal, running_balance=running,
+        ))
+    return out
+
+
+def extract_transactions_from_html(
+    span: StatementSpan,
+) -> list[Transaction] | None:
+    """Try to extract transactions deterministically from OCR-emitted HTML
+    tables in the span. Returns None when no parseable table is found, so
+    the caller can fall back to the SLIDE LLM path.
+    """
+    span_text = "\n".join(p.text for p in span.pages)
+    tables = _find_html_tables(span_text)
+    if not tables:
+        return None
+    year_hint = span.period_start.year if span.period_start else None
+    found_any = False
+    txs: list[Transaction] = []
+    seen: set[str] = set()
+    for table_html in tables:
+        if not _is_transactions_table(table_html):
+            continue
+        found_any = True
+        for t in _parse_transactions_table(table_html, year_hint):
+            sig = _txn_signature(t)
+            if sig in seen:
+                continue
+            seen.add(sig)
+            txs.append(t)
+    if not found_any:
+        return None
+    txs.sort(key=lambda t: (t.date, t.running_balance if t.running_balance is not None else Decimal(0)))
+    logger.info("extract_transactions_from_html: %d transactions across %d table(s)", len(txs), len(tables))
+    return txs
 
 
 WindowLLMCall = Callable[[str], Awaitable[list[Transaction]]]
@@ -254,17 +420,45 @@ async def extract_statement(
     overlap: int = 4,
     max_retries: int = 2,
 ) -> Statement:
-    header = await extract_header(span, bank_config=bank_config, llm_call=header_llm)
-    txs = await extract_transactions(
-        span, bank_config=bank_config, window_llm=window_llm,
-        window=window, overlap=overlap,
+    t_start = time.monotonic()
+    logger.info(
+        "extract_statement.start pages=%d account_last4=%s period=%s..%s",
+        len(span.pages), span.account_last4, span.period_start, span.period_end,
     )
+    header = await extract_header(span, bank_config=bank_config, llm_call=header_llm)
+    logger.info("extract_statement.header_done elapsed=%.1fs", time.monotonic() - t_start)
+
+    # Fast path: parse transactions deterministically from OCR-emitted HTML
+    # tables when available. Falls through to LLM SLIDE if no parseable
+    # table is found in the span.
+    html_txs = extract_transactions_from_html(span)
+    used_html = html_txs is not None and len(html_txs) > 0
+    if used_html:
+        txs = html_txs
+        logger.info(
+            "extract_statement.html_path %d transactions parsed without LLM",
+            len(txs),
+        )
+    else:
+        logger.info("extract_statement.slide_fallback running SLIDE map-reduce")
+        txs = await extract_transactions(
+            span, bank_config=bank_config, window_llm=window_llm,
+            window=window, overlap=overlap,
+        )
     txs = attach_bboxes(txs, span)
     recon = _compute_reconciliation(header.summary, txs)
+    logger.info(
+        "extract_statement.first_recon ok=%s delta=%s txs=%d elapsed=%.1fs",
+        recon.ok, recon.delta, len(txs), time.monotonic() - t_start,
+    )
+
     iteration = 0
     while not recon.ok and iteration < max_retries:
         iteration += 1
-        # Full reparse with delta hint injected via window_llm wrapper.
+        logger.info("extract_statement.retry %d/%d delta=%s", iteration, max_retries, recon.delta)
+        # Retry path: if we used the deterministic HTML extractor and still
+        # didn't balance, switch to SLIDE for the retry — the LLM may pick
+        # up rows the table parser missed (e.g. visually merged rows).
         txs = await extract_transactions(
             span, bank_config=bank_config,
             window_llm=_make_hinted_llm(window_llm, recon.delta),
@@ -272,11 +466,16 @@ async def extract_statement(
         )
         txs = attach_bboxes(txs, span)
         recon = _compute_reconciliation(header.summary, txs, iteration=iteration)
+
     fields = dict(
         account=header.account,
         summary=header.summary,
         transactions=txs,
         reconciliation=recon,
+    )
+    logger.info(
+        "extract_statement.done ok=%s iterations=%d txs=%d total_elapsed=%.1fs",
+        recon.ok, iteration, len(txs), time.monotonic() - t_start,
     )
     if recon.ok:
         return Statement(**fields, confidence=1.0)

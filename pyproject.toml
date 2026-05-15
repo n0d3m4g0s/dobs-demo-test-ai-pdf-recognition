@@ -16,6 +16,9 @@ dependencies = [
   "streamlit>=1.36",
   "streamlit-pdf-viewer>=0.0.19",
   "python-dotenv>=1.0",
+  "zai-sdk>=0.2",
+  "beautifulsoup4>=4.12",
+  "lxml>=5.0",
 ]
 
 [project.optional-dependencies]

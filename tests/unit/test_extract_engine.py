@@ -241,3 +241,75 @@ async def test_extract_transactions_dedups_duplicate_across_windows():
     # Multiple windows -> multiple invocations -> single deduped result.
     assert len(txs) == 1
     assert txs[0].description == "DUPLICATE"
+
+
+# ---- HTML table extractor ---------------------------------------------------
+
+from bse.extract_engine import (
+    _parse_amount,
+    _parse_date,
+    extract_transactions_from_html,
+)
+
+
+def test_parse_amount_handles_commas_and_dollar():
+    assert _parse_amount("1,809.28") == Decimal("1809.28")
+    assert _parse_amount("$1,809.28") == Decimal("1809.28")
+    assert _parse_amount("") is None
+    assert _parse_amount("(20.50)") == Decimal("-20.50")
+    assert _parse_amount("$0.00") == Decimal("0.00")
+
+
+def test_parse_date_handles_us_and_short_month():
+    assert _parse_date("Apr 01", year_hint=2025) == date(2025, 4, 1)
+    assert _parse_date("04/01/2025", year_hint=None) == date(2025, 4, 1)
+    assert _parse_date("2025-04-01", year_hint=None) == date(2025, 4, 1)
+    assert _parse_date("", year_hint=2025) is None
+    assert _parse_date("nonsense", year_hint=2025) is None
+
+
+def test_extract_transactions_from_html_parses_ixonia_style_table():
+    page_text = (
+        "## MISCELLANEOUS DEBITS & CREDITS\n\n"
+        '<table><thead><tr><th>Date</th><th>Description</th><th>Deposits</th>'
+        '<th>Withdrawals</th><th>Balance</th></tr></thead><tbody>'
+        '<tr><td>Apr 01</td><td>BEGINNING BALANCE</td><td></td><td></td>'
+        '<td>$597,068.70</td></tr>'
+        '<tr><td>Apr 01</td><td>AIRLINEHYD VENDOR PMT</td><td>1,809.28</td>'
+        '<td></td><td>598,877.98</td></tr>'
+        '<tr><td>Apr 01</td><td>MID ATLANTIC TR</td><td></td><td>1,852.51</td>'
+        '<td>611,134.39</td></tr>'
+        "</tbody></table>"
+    )
+    page = Page(number=1, text=page_text, words=[], source="ocr", confidence=0.85)
+    span = StatementSpan(pages=[page], period_start=date(2025, 4, 1),
+                         period_end=date(2025, 4, 30))
+    txs = extract_transactions_from_html(span)
+    assert txs is not None
+    # BEGINNING BALANCE row has no deposit/withdrawal -> skipped.
+    assert len(txs) == 2
+    assert txs[0].date == date(2025, 4, 1)
+    assert txs[0].description == "AIRLINEHYD VENDOR PMT"
+    assert txs[0].deposit == Decimal("1809.28")
+    assert txs[0].withdrawal is None
+    assert txs[0].running_balance == Decimal("598877.98")
+    assert txs[1].withdrawal == Decimal("1852.51")
+
+
+def test_extract_transactions_from_html_returns_none_when_no_table():
+    page = Page(number=1, text="just some plain text, no tables here.",
+                words=[], source="ocr", confidence=0.85)
+    span = StatementSpan(pages=[page])
+    assert extract_transactions_from_html(span) is None
+
+
+def test_extract_transactions_from_html_skips_non_transaction_table():
+    """A summary table (Balance Summary) should not be parsed as transactions."""
+    page_text = (
+        '<table><tr><td>Beginning Balance as of 04/01/2025</td><td>$597,068.70</td></tr>'
+        '<tr><td>Ending Balance as of 04/30/2025</td><td>$509,121.59</td></tr></table>'
+    )
+    page = Page(number=1, text=page_text, words=[], source="ocr", confidence=0.85)
+    span = StatementSpan(pages=[page])
+    # No header tokens (date/description/deposit/...): returns None.
+    assert extract_transactions_from_html(span) is None

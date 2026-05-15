@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import logging
 import os
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TypeVar
@@ -21,6 +23,13 @@ from pydantic import BaseModel
 from zai import ZaiClient
 
 from bse.schemas import WordBBox
+
+logger = logging.getLogger(__name__)
+
+# Per-call timeout for any LLM API request. 90s is generous enough for slow
+# server-side generation but bounds total wait so a stuck call cannot hang the
+# whole pipeline. Adjust via env if needed.
+LLM_CALL_TIMEOUT_S = float(os.environ.get("BSE_LLM_TIMEOUT_S", "90"))
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -103,20 +112,59 @@ async def chat_structured(
     model: str | None = None,
     max_retries: int = 2,
     extra: dict | None = None,
+    timeout_s: float | None = None,
 ) -> tuple[T, Usage]:
-    """Single structured chat completion with tool-calling JSON enforcement.
+    """Single structured chat completion with JSON-mode enforcement.
 
     Returns (parsed_response, usage). Cost is computed from token counts.
+
+    Wraps the underlying Instructor call in `asyncio.wait_for` so a stuck
+    LLM request times out instead of blocking forever. Each call logs
+    entry / exit with model + prompt size + elapsed wall-time so the
+    orchestrator pipeline never appears silently frozen.
     """
     inst = client._instructor if client._instructor is not None else client.structured()
-    obj, raw = await inst.create_with_completion(
-        model=model or client.text_model,
-        messages=messages,
-        response_model=response_model,
-        max_retries=max_retries,
-        **(extra or {}),
+    actual_model = model or client.text_model
+    prompt_chars = sum(len(m.get("content", "")) for m in messages if isinstance(m.get("content"), str))
+    schema_name = getattr(response_model, "__name__", str(response_model))
+    deadline = timeout_s if timeout_s is not None else LLM_CALL_TIMEOUT_S
+    started = time.monotonic()
+    logger.info(
+        "chat_structured.start model=%s schema=%s prompt_chars=%d max_retries=%d timeout_s=%.1f",
+        actual_model, schema_name, prompt_chars, max_retries, deadline,
     )
-    return obj, Usage.from_response(raw, GLM_4_6_INPUT_USD, GLM_4_6_OUTPUT_USD)
+    try:
+        obj, raw = await asyncio.wait_for(
+            inst.create_with_completion(
+                model=actual_model,
+                messages=messages,
+                response_model=response_model,
+                max_retries=max_retries,
+                **(extra or {}),
+            ),
+            timeout=deadline,
+        )
+    except asyncio.TimeoutError:
+        elapsed = time.monotonic() - started
+        logger.error(
+            "chat_structured.timeout model=%s schema=%s elapsed=%.1fs prompt_chars=%d",
+            actual_model, schema_name, elapsed, prompt_chars,
+        )
+        raise
+    except Exception as e:
+        elapsed = time.monotonic() - started
+        logger.error(
+            "chat_structured.error model=%s schema=%s elapsed=%.1fs err=%s: %s",
+            actual_model, schema_name, elapsed, type(e).__name__, str(e)[:200],
+        )
+        raise
+    usage = Usage.from_response(raw, GLM_4_6_INPUT_USD, GLM_4_6_OUTPUT_USD)
+    logger.info(
+        "chat_structured.ok model=%s schema=%s elapsed=%.1fs in_tok=%d out_tok=%d cost=$%.4f",
+        actual_model, schema_name, time.monotonic() - started,
+        usage.input_tokens, usage.output_tokens, usage.cost_usd,
+    )
+    return obj, usage
 
 
 def render_page_png(pdf_path: Path, page_number: int, dpi: int = 200) -> bytes:
