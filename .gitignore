@@ -37,3 +37,10 @@ configs/banks/_autodiscovered/
 data/*.pdf
 data/*.txt
 !data/.gitkeep
+# Root-level sample data (alternate path used early in the project)
+/Binder2_Redacted.pdf
+/ixonia_binder2_ocr.txt
+
+# Run artefacts
+.runs/
+.claude/

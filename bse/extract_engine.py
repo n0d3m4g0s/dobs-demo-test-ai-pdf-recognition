@@ -108,9 +108,15 @@ def _table_slice(lines: list[str], bank_config: BankConfig | None) -> list[str]:
 
 
 def _txn_signature(t: Transaction) -> str:
+    """Dedupe key tight enough to distinguish two same-amount same-desc rows
+    on the same day. Real statements often have a repeated $25 wire fee or
+    similar; only when running_balance also matches is the row a true dupe
+    (e.g. an overlap between consecutive SLIDE windows).
+    """
     desc_hash = hashlib.md5(t.description.encode()).hexdigest()[:8]
     amt = t.deposit if t.deposit is not None else (t.withdrawal or 0)
-    return f"{t.date.isoformat()}|{amt}|{desc_hash}"
+    bal = t.running_balance if t.running_balance is not None else "_"
+    return f"{t.date.isoformat()}|{amt}|{desc_hash}|{bal}"
 
 
 # ---- Direct HTML-table extraction (fast path) -------------------------------
@@ -139,9 +145,13 @@ def _parse_amount(cell: str) -> Decimal | None:
     """Parse '1,809.28' / '$1,809.28' / '(20.50)' / '' into Decimal.
 
     Returns None when the cell is empty, malformed, or the parsed value
-    looks like a misaligned column artifact (e.g. an ACH reference number
-    of 10+ digits pretending to be a dollar amount). Sanity threshold is
-    $100M — well above any real bank-statement transaction we expect.
+    looks like a misaligned column artifact:
+      - reference numbers (8+ digits, no decimal point) — Real US bank
+        statements always print cents;
+      - bare date tokens ("Sep 25") — alphabetic characters mean this is
+        not a dollar amount even though digits could be stripped out;
+      - amounts above $100M — orders of magnitude past any real bank
+        transaction.
     """
     s = (cell or "").strip()
     if not s:
@@ -150,8 +160,14 @@ def _parse_amount(cell: str) -> Decimal | None:
     negative = s.startswith("(") and s.endswith(")")
     if negative:
         s = s[1:-1]
+    # Reject strings with embedded alphabetic characters — Real amounts
+    # contain at most a leading "$" and digits / comma / period / minus.
+    # Strings like "Sep 25" would otherwise get stripped to "25" and parse
+    # as $25, polluting transaction extraction with OCR-merged garbage.
+    if any(c.isalpha() for c in s):
+        return None
     # Reject strings that look like reference numbers: lots of digits and
-    # no decimal point. Real US bank statements always print cents.
+    # no decimal point.
     digits = sum(c.isdigit() for c in s)
     has_dot = "." in s
     if digits >= 8 and not has_dot:
@@ -623,7 +639,42 @@ async def extract_statement(
         "extract_statement.start pages=%d account_last4=%s period=%s..%s",
         len(span.pages), span.account_last4, span.period_start, span.period_end,
     )
-    header = await extract_header(span, bank_config=bank_config, llm_call=header_llm)
+    try:
+        header = await extract_header(span, bank_config=bank_config, llm_call=header_llm)
+    except Exception as e:
+        logger.error(
+            "extract_statement.header_failed (%s); falling back to span anchors + zero summary",
+            type(e).__name__,
+        )
+        from bse.schemas import Period
+        header = HeaderResult(
+            account=Account(
+                bank=span.bank_name,
+                account_last4=span.account_last4,
+                period=Period(
+                    start=span.period_start or date.today(),
+                    end=span.period_end or date.today(),
+                ),
+            ),
+            summary=Summary(
+                beginning_balance=Decimal(0), ending_balance=Decimal(0),
+                deposits_total=Decimal(0), deposits_count=0,
+                withdrawals_total=Decimal(0), withdrawals_count=0,
+            ),
+        )
+
+    # Overlay span's anchor-detected fields onto header.account when the LLM
+    # left them blank. Anchor detection is deterministic and high-precision;
+    # the LLM is only a backstop for these specific fields.
+    if not header.account.account_last4 and span.account_last4:
+        header.account = header.account.model_copy(
+            update={"account_last4": span.account_last4}
+        )
+    if not header.account.bank and span.bank_name:
+        header.account = header.account.model_copy(
+            update={"bank": span.bank_name}
+        )
+
     logger.info("extract_statement.header_done elapsed=%.1fs", time.monotonic() - t_start)
 
     # Fast path: parse transactions deterministically from OCR-emitted HTML
