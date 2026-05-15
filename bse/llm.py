@@ -31,20 +31,41 @@ logger = logging.getLogger(__name__)
 # whole pipeline. Adjust via env if needed.
 LLM_CALL_TIMEOUT_S = float(os.environ.get("BSE_LLM_TIMEOUT_S", "90"))
 
-# Max concurrent LLM calls to Z.ai. The free/community tier rate-limits at
-# something like 1-2 requests in flight; bursts of 5+ parallel SLIDE windows
-# routinely trip 429. The semaphore is module-level (shared across all
-# chat_structured callers) and tunable via env.
-_LLM_CONCURRENCY = int(os.environ.get("BSE_LLM_MAX_CONCURRENCY", "2"))
-_llm_semaphore: asyncio.Semaphore | None = None
+# Per-model concurrency caps from Z.ai's rate-limit dashboard (May 2026):
+#   GLM-4.6        : 3 concurrent
+#   GLM-4.6V       : 10 concurrent
+#   GLM-OCR        : 2 concurrent
+# Free trial throttles requests with >8K context to 1% of the cap, so the
+# vision path (PNG image easily exceeds 8K of token-equivalent content)
+# is still effectively serial on free tier even though the documented cap
+# is 10. The defaults here match the documented caps; env overrides let
+# us dial back to 1 if a particular trial account hits the 8K throttle.
+_TEXT_CONCURRENCY = int(os.environ.get("BSE_LLM_MAX_CONCURRENCY", "3"))
+_VISION_CONCURRENCY = int(os.environ.get("BSE_VISION_MAX_CONCURRENCY", "10"))
+
+_text_semaphore: asyncio.Semaphore | None = None
+_vision_semaphore: asyncio.Semaphore | None = None
 
 
+def _get_text_semaphore() -> asyncio.Semaphore:
+    """Lazy-init the GLM-4.6 (text) semaphore."""
+    global _text_semaphore
+    if _text_semaphore is None:
+        _text_semaphore = asyncio.Semaphore(_TEXT_CONCURRENCY)
+    return _text_semaphore
+
+
+def _get_vision_semaphore() -> asyncio.Semaphore:
+    """Lazy-init the GLM-4.6V (vision) semaphore."""
+    global _vision_semaphore
+    if _vision_semaphore is None:
+        _vision_semaphore = asyncio.Semaphore(_VISION_CONCURRENCY)
+    return _vision_semaphore
+
+
+# Backwards-compatible alias for callers that don't care which model.
 def _get_llm_semaphore() -> asyncio.Semaphore:
-    """Lazy-init the semaphore so it binds to the current event loop."""
-    global _llm_semaphore
-    if _llm_semaphore is None:
-        _llm_semaphore = asyncio.Semaphore(_LLM_CONCURRENCY)
-    return _llm_semaphore
+    return _get_text_semaphore()
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -148,7 +169,15 @@ async def chat_structured(
         "chat_structured.start model=%s schema=%s prompt_chars=%d max_retries=%d timeout_s=%.1f",
         actual_model, schema_name, prompt_chars, max_retries, deadline,
     )
-    sem = _get_llm_semaphore()
+    # Pick the right semaphore by model class. Vision models (4.6V) have a
+    # 10-concurrent cap; text models (4.6) have a 3-concurrent cap. Mixing
+    # them under a single semaphore wastes capacity on the larger one and
+    # starves the smaller.
+    model_lower = actual_model.lower()
+    if "v" in model_lower.split("-")[-1] or "vision" in model_lower:
+        sem = _get_vision_semaphore()
+    else:
+        sem = _get_text_semaphore()
     try:
         async with sem:
             obj, raw = await asyncio.wait_for(

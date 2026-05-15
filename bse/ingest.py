@@ -17,11 +17,10 @@ from bse.schemas import Document, Page, WordBBox
 
 logger = logging.getLogger(__name__)
 
-# Max in-flight OCR calls. Z.ai layout_parsing rate-limits aggressively on
-# the free/community tier (frequent 429s plus a hard cap that surfaces as
-# APIReachLimitError after the SDK exhausts its internal retries). Default
-# of 2 keeps us under that ceiling while staying ~3x faster than serial.
-# Tunable via env on paid plans.
+# Max in-flight OCR calls. The Z.ai rate-limit dashboard (May 2026) caps
+# GLM-OCR at 2 concurrent requests, so we match that exactly. Pushing
+# above the cap just triggers 429-and-retry cycles for no throughput gain.
+# Override only on paid plans where the cap was lifted.
 _OCR_CONCURRENCY = int(os.environ.get("BSE_OCR_MAX_CONCURRENCY", "2"))
 
 
