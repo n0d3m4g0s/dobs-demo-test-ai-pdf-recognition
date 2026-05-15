@@ -1,6 +1,13 @@
 from pathlib import Path
 
-from bse.bank_config import load_bank_configs
+import pytest
+
+from bse.bank_config import autodiscover_bank, detect_bank, load_bank_configs
+from bse.schemas import Page
+
+
+def _page(text: str) -> Page:
+    return Page(number=1, text=text, words=[], source="text_layer", confidence=1.0)
 
 
 def test_load_bank_configs_returns_list(tmp_path: Path):
@@ -35,17 +42,9 @@ def test_load_real_ixonia_config():
     assert "Ixonia Bank" in names
 
 
-from bse.bank_config import detect_bank
-from bse.schemas import Page
-
-
-def _page(text: str) -> Page:
-    return Page(number=1, text=text, words=[], source="text_layer", confidence=1.0)
-
-
 def test_detect_bank_matches_required_tokens():
     cfgs = load_bank_configs(Path("configs/banks"))
-    p = _page("Ixonia Bank W1046 Marietta Ave.")
+    p = _page("Ixonia Bank W1046 Marietta Ave. ixoniabank.com")
     assert detect_bank(p, cfgs).name == "Ixonia Bank"
 
 
@@ -53,11 +52,6 @@ def test_detect_bank_returns_none_when_no_match():
     cfgs = load_bank_configs(Path("configs/banks"))
     p = _page("Random Federal Credit Union Anytown")
     assert detect_bank(p, cfgs) is None
-
-
-import pytest
-
-from bse.bank_config import autodiscover_bank
 
 
 @pytest.mark.asyncio
@@ -100,4 +94,34 @@ async def test_autodiscover_returns_none_on_low_confidence(tmp_path: Path):
             confidence={"name": 0.3},
         )
     cfg = await autodiscover_bank([_page("...")], llm_call=fake_llm, out_dir=out_dir)
+    assert cfg is None
+
+
+@pytest.mark.asyncio
+async def test_autodiscover_returns_none_on_llm_exception(tmp_path: Path):
+    out_dir = tmp_path / "banks" / "_autodiscovered"
+
+    async def raises(pages):
+        raise RuntimeError("LLM unavailable")
+
+    cfg = await autodiscover_bank([_page("...")], llm_call=raises, out_dir=out_dir)
+    assert cfg is None
+
+
+@pytest.mark.asyncio
+async def test_autodiscover_returns_none_on_empty_confidence(tmp_path: Path):
+    out_dir = tmp_path / "banks" / "_autodiscovered"
+
+    async def empty_conf(pages):
+        from bse.schemas import BankConfigCandidate
+        return BankConfigCandidate(
+            name="Mystery",
+            period_anchors={"start": "?", "end": "?"},
+            date_format="?",
+            section_anchors={"transactions": []},
+            columns={"date": [], "description": [], "deposit": [], "withdrawal": [], "balance": []},
+            confidence={},  # explicitly empty
+        )
+
+    cfg = await autodiscover_bank([_page("...")], llm_call=empty_conf, out_dir=out_dir)
     assert cfg is None

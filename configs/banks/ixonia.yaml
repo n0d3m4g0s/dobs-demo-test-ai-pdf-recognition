@@ -1,7 +1,7 @@
 name: Ixonia Bank
-aliases: ["Ixonia", "Ixonia Bank, WI"]
+aliases: ["IxoniaBank", "Ixonia", "Ixonia Bank, WI"]
 detection:
-  required_tokens: ["Ixonia Bank"]
+  required_tokens: ["Ixonia Bank", "ixoniabank.com"]
   account_format: "XXXXXX####"
 
 period:
@@ -18,8 +18,8 @@ table:
   columns:
     date: ["Date"]
     description: ["Description"]
-    deposit: ["Deposits"]
-    withdrawal: ["Withdrawals"]
+    deposit: ["Deposits", "Credits"]
+    withdrawal: ["Withdrawals", "Debits"]
     balance: ["Balance"]
   date_in_description: false
 
@@ -28,4 +28,5 @@ currency:
   symbol: "$"
 
 quirks:
+  redaction_token: "█"
   trailing_total_line: false

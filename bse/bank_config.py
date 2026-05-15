@@ -75,14 +75,25 @@ async def autodiscover_bank(
     config and return the loaded BankConfig. Otherwise return None."""
     try:
         candidate = await llm_call(pages[:2])
+        if not candidate.confidence:
+            return None
+        if min(candidate.confidence.values()) <= min_confidence:  # I3: strict >, accept only when min > threshold
+            return None
+        cfg = _candidate_to_config(candidate)
     except Exception:
         return None
-    if not candidate.confidence:
-        return None
-    if min(candidate.confidence.values()) < min_confidence:
-        return None
-    cfg = _candidate_to_config(candidate)
+
+    slug = _slugify(cfg.name)
+    if not slug:
+        # Bank name produced an empty slug (e.g. all-non-ASCII). Don't persist
+        # an unnameable file; return the config in-memory but skip the disk write.
+        return cfg
+    target = out_dir / f"{slug}.yaml"
+    if target.exists():
+        # I4: don't overwrite a previously-discovered config. Subsequent runs
+        # should reuse the existing file (the orchestrator will load it via
+        # load_bank_configs the next time).
+        return cfg
     out_dir.mkdir(parents=True, exist_ok=True)
-    target = out_dir / f"{_slugify(cfg.name)}.yaml"
     target.write_text(yaml.safe_dump(cfg.model_dump(), sort_keys=False))
     return cfg
