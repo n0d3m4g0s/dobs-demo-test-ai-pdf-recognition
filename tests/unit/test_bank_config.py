@@ -53,3 +53,51 @@ def test_detect_bank_returns_none_when_no_match():
     cfgs = load_bank_configs(Path("configs/banks"))
     p = _page("Random Federal Credit Union Anytown")
     assert detect_bank(p, cfgs) is None
+
+
+import pytest
+
+from bse.bank_config import autodiscover_bank
+
+
+@pytest.mark.asyncio
+async def test_autodiscover_persists_candidate(tmp_path: Path):
+    out_dir = tmp_path / "banks" / "_autodiscovered"
+
+    async def fake_llm(pages):
+        from bse.schemas import BankConfigCandidate
+        return BankConfigCandidate(
+            name="Acme Federal",
+            aliases=["Acme"],
+            period_anchors={"start": "Opening", "end": "Closing"},
+            date_format="%Y-%m-%d",
+            section_anchors={"transactions": ["TRANSACTIONS"]},
+            columns={"date": ["Date"], "description": ["Memo"],
+                     "deposit": ["Credit"], "withdrawal": ["Debit"], "balance": []},
+            currency_symbol="$",
+            confidence={"name": 0.95, "period_anchors": 0.9,
+                        "section_anchors": 0.85, "columns": 0.8},
+        )
+
+    cfg = await autodiscover_bank([_page("...")], llm_call=fake_llm, out_dir=out_dir)
+    assert cfg is not None
+    assert cfg.name == "Acme Federal"
+    assert (out_dir / "acme-federal.yaml").exists()
+
+
+@pytest.mark.asyncio
+async def test_autodiscover_returns_none_on_low_confidence(tmp_path: Path):
+    out_dir = tmp_path / "banks" / "_autodiscovered"
+
+    async def fake_llm(pages):
+        from bse.schemas import BankConfigCandidate
+        return BankConfigCandidate(
+            name="Mystery Bank",
+            period_anchors={"start": "?", "end": "?"},
+            date_format="?",
+            section_anchors={"transactions": []},
+            columns={"date": [], "description": [], "deposit": [], "withdrawal": [], "balance": []},
+            confidence={"name": 0.3},
+        )
+    cfg = await autodiscover_bank([_page("...")], llm_call=fake_llm, out_dir=out_dir)
+    assert cfg is None
