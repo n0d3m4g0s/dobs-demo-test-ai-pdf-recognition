@@ -35,3 +35,45 @@ def test_compare_summary_diff_when_off_by_cent():
 def test_summary_match_score():
     diff = [{"match": True}, {"match": False}, {"match": True}]
     assert summary_match_score(diff) == 2 / 3
+
+
+def test_run_eval_against_fixture_yaml(tmp_path, monkeypatch):
+    from pathlib import Path
+    etalon = tmp_path / "et.yaml"
+    etalon.write_text("""
+- statement_id: 1
+  pdf: dummy.pdf
+  period_start: 2025-01-01
+  period_end: 2025-01-31
+  account_last4: "0001"
+  bank: Demo
+  summary:
+    beginning_balance: 500.0
+    ending_balance: 560.0
+    deposits_total: 100.0
+    deposits_count: 1
+    withdrawals_total: 40.0
+    withdrawals_count: 1
+  total_transactions: 2
+""")
+
+    def fake_extract(pdf_path: str):
+        return {
+            "account": {
+                "bank": "Demo", "account_last4": "0001",
+                "period": {"start": "2025-01-01", "end": "2025-01-31"},
+            },
+            "summary": {
+                "beginning_balance": 500.0, "ending_balance": 560.0,
+                "deposits_total": 100.0, "deposits_count": 1,
+                "withdrawals_total": 40.0, "withdrawals_count": 1,
+            },
+            "transactions": [], "reconciliation": {"ok": True, "delta": 0.0, "iterations": 0},
+            "confidence": 1.0,
+        }
+
+    monkeypatch.setattr("bse.eval._extract_fn", fake_extract)
+    from bse.eval import run_eval
+    report = run_eval(etalon)
+    assert report["aggregate"]["balance_pass_rate"] == 1.0
+    assert report["aggregate"]["summary_match_score"] == 1.0
