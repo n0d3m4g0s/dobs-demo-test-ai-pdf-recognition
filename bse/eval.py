@@ -71,15 +71,27 @@ def _score_one(entry: dict, target: dict | None) -> dict:
             "found": False,
             "balance_pass": False,
             "summary_diff": [],
+            "tx_count_predicted": None,
+            "tx_count_etalon": entry.get("total_transactions"),
+            "tx_count_match": False,
         }
     pred_summary = Summary.model_validate(target["summary"])
     summary_diff = compare_summary(pred_summary, entry["summary"])
     balance_pass = target["reconciliation"]["ok"]
+    tx_count_predicted = len(target.get("transactions", []))
+    tx_count_etalon = entry.get("total_transactions")
+    tx_count_match = (
+        tx_count_etalon is not None and tx_count_predicted == int(tx_count_etalon)
+    )
     return {
         "statement_id": entry["statement_id"],
         "found": True,
         "balance_pass": balance_pass,
         "summary_diff": summary_diff,
+        "tx_count_predicted": tx_count_predicted,
+        "tx_count_etalon": tx_count_etalon,
+        "tx_count_match": tx_count_match,
+        "reconciliation_delta": target["reconciliation"].get("delta"),
     }
 
 
@@ -106,11 +118,13 @@ def run_eval(etalon_path: Path) -> dict:
                    if d["match"] is not None]
     summary_score = (sum(1 for d in field_diffs if d["match"]) / len(field_diffs)
                      if field_diffs else 0.0)
+    tx_count_match = sum(1 for r in statement_reports if r.get("tx_count_match"))
     return {
         "statements": statement_reports,
         "aggregate": {
             "balance_pass_rate": balance_ok / total if total else 0.0,
             "summary_match_score": summary_score,
+            "tx_count_match_rate": tx_count_match / total if total else 0.0,
             "n_statements": total,
         },
     }
