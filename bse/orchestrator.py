@@ -1,4 +1,11 @@
-"""L5: Orchestrator. Glues L1-L4 and produces ExtractionResult."""
+"""L5: Orchestrator. Glues L1-L4 and produces ExtractionResult.
+
+Public surface
+--------------
+StatementExtractionAgent  -- dataclass, injectable extract_fn for tests
+make_live_agent()         -- production factory backed by Z.ai LLM client
+ExtractFn                 -- type alias for the per-statement callback
+"""
 from __future__ import annotations
 
 import asyncio
@@ -135,3 +142,6 @@ def make_live_agent(cache_dir: Path | None = None) -> StatementExtractionAgent:
         llm_segmenter=seg_llm,
         llm_autodiscover=auto_llm,
     )
+
+
+__all__ = ["StatementExtractionAgent", "make_live_agent", "ExtractFn"]
