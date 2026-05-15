@@ -35,3 +35,47 @@ async def test_orchestrator_runs_pipeline(text_pdf_path: Path):
     result = await agent.run(text_pdf_path)
     assert result.bundle is False
     assert len(result.statements) == 1
+
+
+def test_extract_returns_dict_for_single_statement(text_pdf_path: Path, monkeypatch):
+    import bse
+    # Inject the test agent factory: stub extraction returns one statement.
+    monkeypatch.setattr(
+        "bse._make_agent",
+        lambda: StatementExtractionAgent.for_test(per_statement=_stub_extract),
+    )
+    out = bse.extract(text_pdf_path)
+    assert isinstance(out, dict)
+    assert "account" in out
+    assert out["account"]["account_last4"] == "0000"
+
+
+def test_extract_returns_list_for_bundle(text_pdf_path: Path, monkeypatch):
+    """When the orchestrator surfaces multiple statements, extract() returns a list."""
+    import bse
+
+    captured_spans: list[StatementSpan] = []
+
+    def per_statement_capturing(span: StatementSpan) -> Statement:
+        captured_spans.append(span)
+        return _stub_extract(span)
+
+    # Force bundle: use an agent that produces two spans by stubbing segment.
+    # The simplest test path: override segment_bundle to return 2 spans.
+    from bse import orchestrator
+
+    async def fake_segment(doc, llm_fallback=None):
+        # Two synthetic spans pointing at the same pages.
+        return [
+            StatementSpan(pages=doc.pages, detection_method="anchor"),
+            StatementSpan(pages=doc.pages, detection_method="anchor"),
+        ]
+
+    monkeypatch.setattr("bse.orchestrator.segment_bundle", fake_segment)
+    monkeypatch.setattr(
+        "bse._make_agent",
+        lambda: StatementExtractionAgent.for_test(per_statement=per_statement_capturing),
+    )
+    out = bse.extract(text_pdf_path)
+    assert isinstance(out, list)
+    assert len(out) == 2
