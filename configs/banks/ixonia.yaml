@@ -1,0 +1,31 @@
+name: Ixonia Bank
+aliases: ["Ixonia", "Ixonia Bank, WI"]
+detection:
+  required_tokens: ["Ixonia Bank"]
+  account_format: "XXXXXX####"
+
+period:
+  date_format: "%m/%d/%Y"
+  period_anchors:
+    start: "Beginning Balance as of"
+    end: "Ending Balance as of"
+
+table:
+  section_anchors:
+    transactions: ["MISCELLANEOUS DEBITS & CREDITS"]
+    checks: ["CHECKS PAID"]
+    fees: ["SERVICE CHARGES"]
+  columns:
+    date: ["Date"]
+    description: ["Description"]
+    deposit: ["Deposits"]
+    withdrawal: ["Withdrawals"]
+    balance: ["Balance"]
+  date_in_description: false
+
+currency:
+  default: USD
+  symbol: "$"
+
+quirks:
+  trailing_total_line: false
