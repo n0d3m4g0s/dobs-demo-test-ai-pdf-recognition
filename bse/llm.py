@@ -6,9 +6,9 @@ constructed by the orchestrator and passed to L2/L3/L4 helpers.
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import os
-import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TypeVar
@@ -16,8 +16,9 @@ from typing import TypeVar
 import instructor
 import pymupdf
 from dotenv import load_dotenv
-from openai import AsyncOpenAI
+from openai import AsyncOpenAI, OpenAI
 from pydantic import BaseModel
+from zai import ZaiClient
 
 from bse.schemas import WordBBox
 
@@ -125,60 +126,90 @@ def render_page_png(pdf_path: Path, page_number: int, dpi: int = 200) -> bytes:
         doc.close()
 
 
-_BBOX_RE = re.compile(
-    r"<\|begin_of_box\|>\((\d+),(\d+),(\d+),(\d+)\)([^<]*)<\|end_of_box\|>"
-)
+def _layout_to_word_bboxes(
+    layout_details, page_number: int, page_width: int | None = None,
+    page_height: int | None = None,
+) -> tuple[str, list[WordBBox]]:
+    """Convert GLM-OCR LayoutDetail regions into IR text + WordBBox list.
 
+    Each region becomes ONE WordBBox covering the whole region (its
+    bbox_2d) with the region's text content. Tables keep their HTML content
+    intact — downstream parsers can detect "<table" and split rows. Image-
+    only regions are skipped (no useful text).
 
-def _parse_glm_ocr_output(content: str, page_number: int) -> tuple[str, list[WordBBox]]:
-    """Split GLM-OCR markup into plain text and WordBBox list.
-
-    Inter-marker characters (whatever GLM emits between boxes — spaces,
-    punctuation, occasional unboxed tokens) are kept in the plain-text string
-    intentionally so callers don't lose unstructured context. Only the
-    boxed-and-non-empty fragments become WordBBox entries.
+    The bbox coordinates from GLM-OCR are absolute pixels relative to the
+    rendered page image. page_width / page_height are accepted for callers
+    that want to denormalize or pass through; we don't transform here.
     """
     words: list[WordBBox] = []
-    plain_parts: list[str] = []
-    cursor = 0
-    for m in _BBOX_RE.finditer(content):
-        plain_parts.append(content[cursor:m.start()])
-        x, y, x1, y1 = (float(v) for v in m.group(1, 2, 3, 4))
-        text = m.group(5).strip()
-        if text:
-            words.append(WordBBox(text=text, page=page_number,
-                                  x=x, y=y, w=x1 - x, h=y1 - y))
-            plain_parts.append(text + " ")
-        cursor = m.end()
-    plain_parts.append(content[cursor:])
-    return ("".join(plain_parts).strip(), words)
+    text_parts: list[str] = []
+    for region in layout_details or []:
+        content = (region.content or "").strip()
+        if not content:
+            continue
+        text_parts.append(content)
+        bbox = region.bbox_2d or [0.0, 0.0, 0.0, 0.0]
+        x0, y0, x1, y1 = bbox
+        words.append(WordBBox(
+            text=content, page=page_number,
+            x=float(x0), y=float(y0),
+            w=float(x1 - x0), h=float(y1 - y0),
+        ))
+    return ("\n\n".join(text_parts), words)
+
+
+def ocr_page_sync(
+    client: LLMClient, pdf_path: Path, page_number: int
+) -> tuple[str, list[WordBBox]]:
+    """Sync OCR (Z.ai GLM-OCR layout_parsing) for a single PDF page.
+
+    Used by the L1 ingest cascade, whose existing callback contract is sync
+    (Callable[[Path, int], tuple[str, list[WordBBox]]]). The zai-sdk is also
+    sync, so no thread juggling here.
+    """
+    png = render_page_png(pdf_path, page_number)
+    data_url = f"data:image/png;base64,{base64.b64encode(png).decode()}"
+    zai = ZaiClient(api_key=client.api_key, base_url=client.base_url)
+    resp = zai.layout_parsing.create(model=client.ocr_model, file=data_url)
+    layout = resp.layout_details[0] if resp.layout_details else []
+    page_w = page_h = None
+    if resp.data_info and resp.data_info.pages:
+        page_w = resp.data_info.pages[0].width
+        page_h = resp.data_info.pages[0].height
+    return _layout_to_word_bboxes(layout, page_number, page_w, page_h)
 
 
 async def ocr_page_via_api(
     client: LLMClient, pdf_path: Path, page_number: int
 ) -> tuple[str, list[WordBBox]]:
-    """OCR a single page using Z.ai GLM-OCR via vision API."""
+    """Async wrapper around ocr_page_sync. Use this when the caller is async."""
+    return await asyncio.to_thread(ocr_page_sync, client, pdf_path, page_number)
+
+
+def vision_page_sync(
+    client: LLMClient, pdf_path: Path, page_number: int
+) -> tuple[str, list[WordBBox]]:
+    """Sync vision-LLM fallback. Returns text only (no bboxes)."""
     png = render_page_png(pdf_path, page_number)
     data_url = f"data:image/png;base64,{base64.b64encode(png).decode()}"
-    raw = client._raw()
-    resp = await raw.chat.completions.create(
-        model=client.ocr_model,
+    sync_openai = OpenAI(api_key=client.api_key, base_url=client.base_url)
+    resp = sync_openai.chat.completions.create(
+        model=client.vision_model,
         messages=[
             {"role": "user", "content": [
                 {"type": "image_url", "image_url": {"url": data_url}},
                 {"type": "text",
-                 "text": "Transcribe this page using GLM-OCR bbox markup."},
+                 "text": "Transcribe the page verbatim, preserving column order."},
             ]},
         ],
     )
-    content = resp.choices[0].message.content or ""
-    return _parse_glm_ocr_output(content, page_number)
+    return (resp.choices[0].message.content or "", [])
 
 
 async def vision_page_via_api(
     client: LLMClient, pdf_path: Path, page_number: int
 ) -> tuple[str, list[WordBBox]]:
-    """Last-resort vision-LLM transcription. Returns text only, no bboxes."""
+    """Async wrapper for vision_page_sync. Returns text only (no bboxes)."""
     png = render_page_png(pdf_path, page_number)
     data_url = f"data:image/png;base64,{base64.b64encode(png).decode()}"
     raw = client._raw()

@@ -21,7 +21,8 @@ from pydantic import BaseModel
 from bse.bank_config import autodiscover_bank, detect_bank, load_bank_configs
 from bse.extract_engine import extract_statement
 from bse.ingest import ingest_document
-from bse.llm import LLMClient, chat_structured
+from bse.ingest import OCRFn, VisionFn
+from bse.llm import LLMClient, chat_structured, ocr_page_sync, vision_page_sync
 from bse.schemas import (
     Account, BankConfig, BankConfigCandidate, Document, ExtractionResult,
     Page, Period, Reconciliation, SegmentationResult, Statement, StatementSpan,
@@ -48,6 +49,8 @@ class StatementExtractionAgent:
     bank_config_dir: Path = field(default_factory=lambda: Path("configs/banks"))
     llm_segmenter: Callable | None = None
     llm_autodiscover: Callable | None = None
+    ocr_fn: OCRFn | None = None
+    vision_fn: VisionFn | None = None
 
     @classmethod
     def for_test(
@@ -69,7 +72,12 @@ class StatementExtractionAgent:
         # deferred to a future iteration since the cascade handles OCR internally.
         _ = txt_path
         started = time.monotonic()
-        doc = ingest_document(pdf_path, cache_dir=self.cache_dir)
+        doc = ingest_document(
+            pdf_path,
+            ocr_fn=self.ocr_fn,
+            vision_fn=self.vision_fn,
+            cache_dir=self.cache_dir,
+        )
         configs = load_bank_configs(self.bank_config_dir)
         bank_cfg: BankConfig | None = None
         if doc.pages:
@@ -176,12 +184,23 @@ def make_live_agent(cache_dir: Path | None = None) -> StatementExtractionAgent:
             span, bank_config=None, header_llm=header_llm, window_llm=window_llm,
         )
 
+    # Sync OCR / vision callbacks for L1 ingest cascade. These are sync because
+    # ingest_document iterates pages synchronously; the underlying zai-sdk and
+    # OpenAI clients used here are both sync clients.
+    def _ocr(pdf_path: Path, page_number: int):
+        return ocr_page_sync(client, pdf_path, page_number)
+
+    def _vision(pdf_path: Path, page_number: int):
+        return vision_page_sync(client, pdf_path, page_number)
+
     return StatementExtractionAgent(
         extract_fn=per_statement,
         cache_dir=cache_dir,
         bank_config_dir=Path("configs/banks"),
         llm_segmenter=seg_llm,
         llm_autodiscover=auto_llm,
+        ocr_fn=_ocr,
+        vision_fn=_vision,
     )
 
 

@@ -1,80 +1,3 @@
- 1. Multi-statement bundle: один PDF = 10 выписок (apr-2025, may-2025, jun-2024 ... dec-2024), плюс один альтернативный счёт (4623) в
-  sep-2024. То есть extract должен возвращать массив результатов или агент должен сегментировать сам. ТЗ говорит "one statement in -> one
-   structured result out", но образец Binder2_Redacted.pdf это bundle. Нужно решить: сегментировать или считать, что вход всегда один
-  statement (в проде).
-  2. Etalon ground truth уже есть — 10 строк с точными deposits/withdrawals/counts -> это золотой набор для пайплайна оценки. Без него
-  тестирование вслепую.
-  3. Generalization без правок кода -> агентная архитектура с LLM, schema-driven. Жёсткий regex для Ixonia не годится: будет провален
-  пункт 3 grading'а.
-  4. Reconciliation = first-class требование. Должен возвращать reconciled: bool + diff. Это и сигнал качества, и self-check.
-  5. Redacted поля: account number, имена контрагентов частично замазаны. Это шум для LLM, тестим устойчивость.
-  6. OCR ошибки: 1664* vs 4664 (звёздочка из OCR-артефакта), CHECK #0 (нолик), Pane вместо Page. Опираться только на OCR-текст нельзя;
-  нужно либо переOCR-ить страницы (например через GPT-4 vision / Claude vision / Azure Doc Intelligence напрямую), либо использовать PDF 
-  text layer + vision fallback.
-  7. Большой документ: 99 страниц, 53MB. Передавать целиком в LLM каждый раз = дорого/медленно. Нужен chunking по segment'ам +
-  map-reduce.
-  8. Видимые из etalon тонкости: один и тот же сентябрь содержит две выписки на разные счета (4664 и 4623), причём вторая полностью
-  балансится сама в себе (336565 = 336565). Это значит счёт типа "sweep" или "operating". Сегментация по Beginning Balance хороша, но
-  если в OCR баланс встречается дважды на разных аккаунтах -> чёткий ключ группировки = (account_last4, period).
-  9. 30-мин демо + unseen statements -> архитектура должна выдержать чужие банки (Chase, Wells Fargo, BoA с другими layout'ами).
-  LLM-first с маленьким количеством hard-coded предположений.
-
-  ===
-
-  Вопрос 1 из серии. Главное противоречие в ТЗ: контракт vs sample.
-
-  ТЗ описывает контракт:
-
-  def extract(pdf_path: str, txt_path: str | None = None) -> dict
-
-  Возвращает один объект с account, summary, transactions. То есть
-  "one statement in -> one structured result out".
-
-  Но Binder2_Redacted.pdf это bundle из 10 выписок (apr-2025,
-  may-2025, jun-2024, jul-2024, aug-2024, sep-2024 на счёт 4664,
-  sep-2024 на счёт 4623, oct-2024, nov-2024, dec-2024).
-  Etalon-таблица оценивает все 10 отдельно. На unseen-выписках,
-  скорее всего, дадут уже по одной за раз, но не гарантировано.
-
-  Как трактуем контракт?
-
-  ===
-
-  В README честно пишем: "ТЗ говорит one in -> one out; sample
-  это bundle; интерпретируем как "one statement = одна структура;
-  bundle = массив таких структур"; rationale + как переключать
-  поведение." Это часть "self-reported known weaknesses" по ТЗ.
-
-  ===
-
-  Контекст: ТЗ просит "Agent", не "extractor". Слово "Agent" в
-  свежей терминологии Anthropic это не "LLM-вызов с промптом", а
-  LLM, которая в цикле сама вызывает инструменты, проверяет
-  результаты, исправляет себя. У нас как раз идеальная задача под
-  это: hard reconciliation constraint = встроенный self-check,
-  агент может в цикле "извлёк -> проверил по beginning+Σ-Σ=ending
-  -> увидел расхождение -> перечитал страницу -> поправил".
-
-  ===
-
-  КАК ОПТИМИЗИРОВАТЬ?
-  Используем OCR-модель по АПИ или что-то свое крутим?
-  Нам для агента точно нужен флагман?
-  А у нас не будет вендор-лока на OpenAI PythonSDK? Может лучше какой-нибудь screwAi или langraph? или другие фреймворки
-
-  ===
-
-  Постоянная память по выпискам/банкам, чтобы сразу стратегию выработать
-  Система метрик
-  Система экспериментов
-
-  А точно это лучший вариант? Hybrid OCR-first + LLM с агентным reconcile loop
-
-===
-
-Составить бэклог "хотелось бы сделать, но за рамками ТЗ"
-
-===
 
 Phase 2 ingest calibration on data/Binder2_Redacted.pdf (Ixonia):
 - pages: 99
@@ -94,9 +17,27 @@ externally.
 
 ===
 
-Phase 4 segmentation calibration:
-- ixonia_binder2_ocr.txt anchor hits: 15 beginning, 15 ending (expected ~10 each; higher because OCR text spans multiple statement months and some pages repeat the header)
-- _ACCT_RE hits on OCR text: Counter({'4664': 26, '1664': 9, '664': 4, '4623': 1}); etalon values 4664/1664/4623 dominate. The four '664' hits are OCR artifacts where '4664' was split across lines, not regex false positives. The earlier note with 4623=227 was a raw 4-digit search, not the actual regex.
-- on Binder2_Redacted.pdf raster IR: 1 span (expected 1; OCR not wired until Phase 9)
-- _ACCT_RE was relaxed to make "Number" optional because the plan's own tests use "Account 4664" without the word "Number"; zero false positives on real Ixonia OCR text — all 40 hits are in canonical "Account Number" contexts.
-- segmentation logic is sound; full validation deferred to Phase 9 live run.
+Phase 9 first-live-call findings (GLM-OCR via zai-sdk layout_parsing):
+- Endpoint: client.layout_parsing.create(model="glm-ocr", file=<URL or data:base64>).
+  Returns LayoutParsingResp with md_results (markdown), layout_details (List[List[LayoutDetail]]),
+  data_info (num_pages + per-page width/height), usage (token counts).
+- bbox_2d: ABSOLUTE pixel coordinates (not normalized 0-1000 as DeepWiki claimed),
+  relative to data_info.pages[i].width/height. Example: page1 width=1267 height=1665,
+  bbox=[120, 43, 556, 135].
+- Region labels: "image", "text", "table", "figure" (saw at least image/text/table on Ixonia p1).
+- TABLES are returned as <table> HTML inside the region's content field — already structured
+  with Date | Description | Deposits | Withdrawals | Balance columns split per cell. This is
+  a major win: L3 transaction extraction can parse HTML directly instead of SLIDE-windowing
+  raw OCR text. Saves LLM calls and avoids dedup hassle.
+- Balance Summary on Ixonia p1 matched etalon exactly: $597,068.70 / 81 / $1,214,254.05 / 111
+  / $1,302,201.16 / $509,121.59.
+- Cost: 2243 tokens on 1 page (859 KB PNG) = ~$0.00007. For 99 pages: ~$0.007 OCR-only.
+  Total bundle with L3 extraction will stay well under $1.
+- Implications for L1 redesign:
+  - ocr_page_via_api must switch from chat.completions (open-ai-compatible) to
+    layout_parsing.create (native zai-sdk).
+  - WordBBox semantics: keep absolute pixel coords. Carry page width/height in IR for
+    callers who need to denormalize.
+  - LayoutDetail.label propagates upstream: L2 segment_bundle benefits from "table" labels
+    to find the section_anchors; L3 can use "table" region content directly as already-split rows.
+  - vision_page_via_api stays as final-resort fallback (GLM-4.6V via chat-completions).
