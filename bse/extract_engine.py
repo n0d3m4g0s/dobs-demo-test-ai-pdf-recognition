@@ -222,30 +222,90 @@ def _parse_transactions_table(
 ) -> list[Transaction]:
     """Pull transactions out of one OCR-emitted <table>.
 
-    Assumes the canonical column order Date | Description | Deposits |
-    Withdrawals | Balance (Ixonia layout). For other banks the order may
-    differ — the LLM SLIDE fallback handles those. Rows missing a valid
-    date are skipped (header rows, "BEGINNING BALANCE" sentinel rows etc.).
+    Canonical column order (Ixonia layout):
+        Date | Description | Deposits | Withdrawals | Balance
+
+    When OCR misaligns cells (e.g. a description containing a long ACH
+    reference number gets split into two <td>'s), we recover by anchoring
+    on the last two cells: the right-most cell with a real money-looking
+    value is the running balance, and the cell just before it is the
+    transaction amount (deposit OR withdrawal — decided by whether the
+    balance grew vs. the previous row). Rows without a valid date are
+    skipped (header rows, "BEGINNING BALANCE" sentinel rows etc.).
     """
     soup = BeautifulSoup(table_html, "lxml")
     out: list[Transaction] = []
+    prev_balance: Decimal | None = None
     for tr in soup.find_all("tr"):
         cells = [td.get_text(" ", strip=True) for td in tr.find_all(["td", "th"])]
         if len(cells) < 4:
             continue
-        # Pad cells to 5 (date, desc, dep, wd, bal).
-        cells = (cells + [""] * 5)[:5]
         dt = _parse_date(cells[0], year_hint)
         if dt is None:
+            # Could be a header row; reset running-balance anchor and continue.
+            prev_balance = None
             continue
-        desc = cells[1] or ""
-        deposit = _parse_amount(cells[2])
-        withdrawal = _parse_amount(cells[3])
-        running = _parse_amount(cells[4])
-        # Some rows are pure-balance lines (Beginning/Ending balance) with no
-        # deposit AND no withdrawal — those don't belong as transactions.
+
+        # Canonical 5-cell layout: date | desc | dep | wd | bal
+        if len(cells) == 5:
+            desc = cells[1]
+            deposit = _parse_amount(cells[2])
+            withdrawal = _parse_amount(cells[3])
+            running = _parse_amount(cells[4])
+            # If canonical parse failed to find an amount but the row has
+            # both a running balance and at least one non-empty middle cell
+            # holding a reference-like string, fall back to anchor recovery
+            # (some OCR rows shift the "Description" column into the
+            # "Deposits" slot when descriptions contain long numbers).
+            if (deposit is None and withdrawal is None
+                    and running is not None
+                    and any(cells[i].strip() for i in (2, 3))):
+                amount = None
+                for cand in (cells[3], cells[2]):
+                    if (amt := _parse_amount(cand)) is not None:
+                        amount = amt
+                        break
+                if amount is not None and prev_balance is not None:
+                    if running >= prev_balance:
+                        deposit = amount
+                    else:
+                        withdrawal = amount
+                # Description = anything in cells[1..3] that isn't an amount.
+                desc = " ".join(
+                    c for c in cells[1:4]
+                    if c.strip() and _parse_amount(c) is None
+                ).strip()
+        else:
+            # Anchor-based recovery: take running balance from the
+            # right-most amount-looking cell, and amount from the cell
+            # just before it.
+            running = _parse_amount(cells[-1])
+            amount_cell = cells[-2] if len(cells) >= 2 else ""
+            amount = _parse_amount(amount_cell)
+            # Description = everything between date and amount.
+            desc_cells = cells[1:-2] if len(cells) >= 3 else []
+            desc = " ".join(c for c in desc_cells if c).strip()
+            deposit, withdrawal = None, None
+            if amount is not None:
+                # Decide deposit vs withdrawal by running-balance direction.
+                if prev_balance is not None and running is not None:
+                    if running >= prev_balance:
+                        deposit = amount
+                    else:
+                        withdrawal = amount
+                else:
+                    # No anchor yet — leave the amount unclassified.
+                    # The reconciliation loop will surface this.
+                    deposit = amount
+
+        # Drop pure-balance lines (no deposit AND no withdrawal but with a
+        # running balance) — these are the "BEGINNING BALANCE" / "Ending
+        # Balance" sentinel rows.
         if deposit is None and withdrawal is None and running is not None:
+            prev_balance = running
             continue
+        if running is not None:
+            prev_balance = running
         out.append(Transaction(
             date=dt, description=desc.strip(),
             deposit=deposit, withdrawal=withdrawal, running_balance=running,

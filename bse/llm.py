@@ -31,6 +31,21 @@ logger = logging.getLogger(__name__)
 # whole pipeline. Adjust via env if needed.
 LLM_CALL_TIMEOUT_S = float(os.environ.get("BSE_LLM_TIMEOUT_S", "90"))
 
+# Max concurrent LLM calls to Z.ai. The free/community tier rate-limits at
+# something like 1-2 requests in flight; bursts of 5+ parallel SLIDE windows
+# routinely trip 429. The semaphore is module-level (shared across all
+# chat_structured callers) and tunable via env.
+_LLM_CONCURRENCY = int(os.environ.get("BSE_LLM_MAX_CONCURRENCY", "2"))
+_llm_semaphore: asyncio.Semaphore | None = None
+
+
+def _get_llm_semaphore() -> asyncio.Semaphore:
+    """Lazy-init the semaphore so it binds to the current event loop."""
+    global _llm_semaphore
+    if _llm_semaphore is None:
+        _llm_semaphore = asyncio.Semaphore(_LLM_CONCURRENCY)
+    return _llm_semaphore
+
 T = TypeVar("T", bound=BaseModel)
 
 
@@ -133,17 +148,19 @@ async def chat_structured(
         "chat_structured.start model=%s schema=%s prompt_chars=%d max_retries=%d timeout_s=%.1f",
         actual_model, schema_name, prompt_chars, max_retries, deadline,
     )
+    sem = _get_llm_semaphore()
     try:
-        obj, raw = await asyncio.wait_for(
-            inst.create_with_completion(
-                model=actual_model,
-                messages=messages,
-                response_model=response_model,
-                max_retries=max_retries,
-                **(extra or {}),
-            ),
-            timeout=deadline,
-        )
+        async with sem:
+            obj, raw = await asyncio.wait_for(
+                inst.create_with_completion(
+                    model=actual_model,
+                    messages=messages,
+                    response_model=response_model,
+                    max_retries=max_retries,
+                    **(extra or {}),
+                ),
+                timeout=deadline,
+            )
     except asyncio.TimeoutError:
         elapsed = time.monotonic() - started
         logger.error(
