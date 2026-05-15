@@ -141,19 +141,43 @@ async def extract_transactions(
         )
         return await window_llm(prompt)
 
-    results = await asyncio.gather(*(_one(w) for w in windows))
+    results = await asyncio.gather(
+        *(_one(w) for w in windows), return_exceptions=True
+    )
 
     seen: set[str] = set()
     merged: list[Transaction] = []
     for batch in results:
+        if isinstance(batch, BaseException):
+            # One window's LLM call failed; skip it. Reconciliation will catch
+            # the resulting gap if it's large enough to break the balance.
+            continue
         for t in batch:
             sig = _txn_signature(t)
             if sig in seen:
                 continue
             seen.add(sig)
             merged.append(t)
-    merged.sort(key=lambda t: (t.date, t.running_balance or 0))
+    merged.sort(key=lambda t: (t.date, t.running_balance if t.running_balance is not None else Decimal(0)))
     return merged
+
+
+def _make_hinted_llm(window_llm: WindowLLMCall, delta: Decimal) -> WindowLLMCall:
+    """Wrap a window_llm to inject a reconciliation hint into the prompt.
+
+    Captures `delta` by signature parameter rather than by closure to keep
+    the binding explicit and refactor-safe.
+    """
+    async def hinted(prompt: str) -> list[Transaction]:
+        hinted_prompt = (
+            "PREVIOUS ATTEMPT FAILED. Balance equation off by "
+            f"{delta}. Common causes: digit-flip, swapped deposit/"
+            "withdrawal column, missed transaction, parenthesis-negative "
+            "not parsed. Re-examine carefully and return corrected rows."
+            "\n\n" + prompt
+        )
+        return await window_llm(hinted_prompt)
+    return hinted
 
 
 def _txn_match_key(t: Transaction) -> tuple[str, str]:
@@ -163,15 +187,23 @@ def _txn_match_key(t: Transaction) -> tuple[str, str]:
             f"{amt:.2f}" if amt is not None else "")
 
 
-def attach_bboxes(transactions: list[Transaction], span: StatementSpan) -> list[Transaction]:
+def attach_bboxes(
+    transactions: list[Transaction], span: StatementSpan,
+    *, row_bucket_pts: float = 4.0,
+) -> list[Transaction]:
     """For each transaction, find a row on a page where description-token and
     amount-token co-occur on similar y. Attach a single source_bbox covering
-    that row."""
+    that row.
+
+    Words within `row_bucket_pts` of the same y are treated as one row.
+    Default 4.0 ~= half a 10-pt line height; adjust for banks with
+    tighter/looser table rows.
+    """
     rows: list[tuple[int, float, list[WordBBox]]] = []  # (page, y, words)
     for page in span.pages:
-        by_y: dict[int, list[WordBBox]] = {}
+        by_y: dict[float, list[WordBBox]] = {}
         for w in page.words:
-            key = round(w.y / 4) * 4  # 4-pt rounding to cluster a row
+            key = round(w.y / row_bucket_pts) * row_bucket_pts
             by_y.setdefault(key, []).append(w)
         for y_key, ws in by_y.items():
             rows.append((page.number, float(y_key), ws))
@@ -198,14 +230,16 @@ def attach_bboxes(transactions: list[Transaction], span: StatementSpan) -> list[
     return enriched
 
 
-def _compute_reconciliation(summary: Summary, txs: list[Transaction]) -> Reconciliation:
+def _compute_reconciliation(
+    summary: Summary, txs: list[Transaction], *, iteration: int = 0
+) -> Reconciliation:
     deposits = sum((t.deposit for t in txs if t.deposit is not None), Decimal(0))
     withdrawals = sum((t.withdrawal for t in txs if t.withdrawal is not None), Decimal(0))
     expected = summary.beginning_balance + deposits - withdrawals
     delta = summary.ending_balance - expected
     ok = abs(delta) <= Decimal("0.01")
     return Reconciliation(
-        ok=ok, delta=delta, iterations=0,
+        ok=ok, delta=delta, iterations=iteration,
         reason=None if ok else f"Balance equation off by {delta}",
     )
 
@@ -231,38 +265,26 @@ async def extract_statement(
     while not recon.ok and iteration < max_retries:
         iteration += 1
         # Full reparse with delta hint injected via window_llm wrapper.
-        delta = recon.delta
-
-        async def hinted_llm(prompt: str) -> list[Transaction]:
-            hinted = (
-                "PREVIOUS ATTEMPT FAILED. Balance equation off by "
-                f"{delta}. Common causes: digit-flip, swapped deposit/"
-                "withdrawal column, missed transaction, parenthesis-negative "
-                "not parsed. Re-examine carefully and return corrected rows."
-                "\n\n" + prompt
-            )
-            return await window_llm(hinted)
-
         txs = await extract_transactions(
-            span, bank_config=bank_config, window_llm=hinted_llm,
+            span, bank_config=bank_config,
+            window_llm=_make_hinted_llm(window_llm, recon.delta),
             window=window, overlap=overlap,
         )
         txs = attach_bboxes(txs, span)
-        recon = _compute_reconciliation(header.summary, txs)
-    recon = recon.model_copy(update={"iterations": iteration})
-    if recon.ok:
-        return Statement(
-            account=header.account, summary=header.summary,
-            transactions=txs, reconciliation=recon, confidence=1.0,
-        )
-    return Statement.unvalidated(
-        account=header.account, summary=header.summary,
-        transactions=txs, reconciliation=recon, confidence=0.5,
+        recon = _compute_reconciliation(header.summary, txs, iteration=iteration)
+    fields = dict(
+        account=header.account,
+        summary=header.summary,
+        transactions=txs,
+        reconciliation=recon,
     )
+    if recon.ok:
+        return Statement(**fields, confidence=1.0)
+    return Statement.unvalidated(**fields, confidence=0.5)
 
 
 def find_first_balance_break(
-    txs: list[Transaction], opening: Decimal
+    txs: list[Transaction], opening: Decimal, *, epsilon: Decimal = Decimal("0.01"),
 ) -> int | None:
     """Return the index of the first transaction whose running balance does
     not match the previous running balance plus/minus this row's amount."""
@@ -272,7 +294,7 @@ def find_first_balance_break(
     for i, t in enumerate(txs):
         delta = (t.deposit or Decimal(0)) - (t.withdrawal or Decimal(0))
         expected = prev + delta
-        if abs(t.running_balance - expected) > Decimal("0.01"):
+        if abs(t.running_balance - expected) > epsilon:
             return i
         prev = t.running_balance
     return None

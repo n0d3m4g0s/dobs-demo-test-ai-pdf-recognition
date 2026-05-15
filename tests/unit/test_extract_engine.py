@@ -4,8 +4,24 @@ from pathlib import Path
 
 import pytest
 
-from bse.extract_engine import extract_header
-from bse.schemas import Account, Page, Period, StatementSpan, Summary
+from bse.extract_engine import (
+    attach_bboxes,
+    extract_header,
+    extract_statement,
+    extract_transactions,
+    find_first_balance_break,
+    slide_windows,
+)
+from bse.schemas import (
+    Account,
+    BBox,
+    Page,
+    Period,
+    StatementSpan,
+    Summary,
+    Transaction,
+    WordBBox,
+)
 
 
 def _span(text: str) -> StatementSpan:
@@ -40,9 +56,6 @@ async def test_extract_header_calls_llm_and_returns_account_summary():
     assert "Beginning Balance" in captured["prompt"]
 
 
-from bse.extract_engine import slide_windows
-
-
 def test_slide_windows_basic():
     lines = [f"line {i}" for i in range(10)]
     windows = slide_windows(lines, window=4, overlap=1)
@@ -57,13 +70,8 @@ def test_slide_windows_handles_short_input():
 
 
 def test_slide_windows_validates_overlap():
-    import pytest
     with pytest.raises(ValueError):
         slide_windows(["a", "b"], window=5, overlap=5)
-
-
-from bse.extract_engine import extract_transactions
-from bse.schemas import Transaction
 
 
 @pytest.mark.asyncio
@@ -96,10 +104,6 @@ async def test_extract_transactions_calls_window_llm_and_merges():
     )
     assert call_count >= 1
     assert [t.description for t in txs] == ["PAYMENT", "DEPOSIT"]
-
-
-from bse.extract_engine import attach_bboxes
-from bse.schemas import BBox, WordBBox
 
 
 def test_attach_bboxes_finds_matching_word_line():
@@ -144,7 +148,6 @@ async def test_extract_statement_succeeds_first_try():
                         deposit=None, withdrawal=Decimal("40")),
         ]
 
-    from bse.extract_engine import extract_statement
     stmt = await extract_statement(span, bank_config=None,
                                    header_llm=header_llm, window_llm=window_llm)
     assert stmt.reconciliation.ok is True
@@ -174,7 +177,6 @@ async def test_extract_statement_marks_unreconciled_after_retries():
         return [Transaction(date=date(2025, 1, 1), description="A",
                             deposit=Decimal("100"), withdrawal=None)]
 
-    from bse.extract_engine import extract_statement
     stmt = await extract_statement(span, bank_config=None,
                                    header_llm=header_llm, window_llm=window_llm,
                                    max_retries=2)
@@ -182,9 +184,6 @@ async def test_extract_statement_marks_unreconciled_after_retries():
     assert stmt.reconciliation.iterations == 2
     # window_llm called once initially + 2 retries = 3 times
     assert calls == 3
-
-
-from bse.extract_engine import find_first_balance_break
 
 
 def test_find_first_balance_break_returns_none_when_consistent():
@@ -210,3 +209,35 @@ def test_find_first_balance_break_locates_break():
     ]
     idx = find_first_balance_break(txs, opening=Decimal("500"))
     assert idx == 1
+
+
+def test_find_first_balance_break_returns_none_when_balance_missing():
+    txs = [
+        Transaction(date=date(2025, 1, 1), description="A",
+                    deposit=Decimal("100"), withdrawal=None),
+    ]
+    assert find_first_balance_break(txs, opening=Decimal("500")) is None
+
+
+@pytest.mark.asyncio
+async def test_extract_transactions_dedups_duplicate_across_windows():
+    """When a transaction appears in two overlapping windows, only one survives."""
+    span = _span(
+        "MISCELLANEOUS DEBITS & CREDITS\n"
+        + "\n".join(f"row {i}" for i in range(100))  # long enough to force multiple windows
+    )
+    duplicate_tx = Transaction(
+        date=date(2025, 4, 1), description="DUPLICATE",
+        deposit=Decimal("100.00"), withdrawal=None,
+    )
+
+    async def window_llm_returns_same_tx(prompt: str):
+        return [duplicate_tx]
+
+    txs = await extract_transactions(
+        span, bank_config=None, window_llm=window_llm_returns_same_tx,
+        window=30, overlap=4,
+    )
+    # Multiple windows -> multiple invocations -> single deduped result.
+    assert len(txs) == 1
+    assert txs[0].description == "DUPLICATE"
