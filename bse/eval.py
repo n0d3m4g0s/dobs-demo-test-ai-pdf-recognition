@@ -1,16 +1,18 @@
 """Evaluation harness."""
 from __future__ import annotations
 
-import json
-from datetime import date
 from decimal import Decimal
 from pathlib import Path
 
 import yaml
 
-from bse.schemas import Statement, Summary
+from bse.schemas import Summary
 
-
+# Tolerance for Decimal-field comparison against ground truth. Mirrors the
+# Statement._reconcile validator (schemas.py): both treat differences up to
+# and including 0.01 as a match, so a statement that passes reconciliation
+# is also reported as matching its etalon row when the only delta is
+# rounding-level.
 _TOL = Decimal("0.01")
 
 
@@ -30,7 +32,7 @@ def compare_summary(predicted: Summary, ground: dict) -> list[dict]:
         p = getattr(predicted, f)
         g = ground[f]
         if isinstance(p, Decimal):
-            match = abs(p - Decimal(str(g))) < _TOL
+            match = abs(p - Decimal(str(g))) <= _TOL
         else:
             match = int(p) == int(g)
         out.append({"field": f, "match": match, "predicted": p, "ground": g})
@@ -60,6 +62,25 @@ def _find_target(extracted, account_last4: str, period_start: str) -> dict | Non
                 and str(s["account"]["period"]["start"]) == period_start):
             return s
     return None
+
+
+def _score_one(entry: dict, target: dict | None) -> dict:
+    if target is None:
+        return {
+            "statement_id": entry["statement_id"],
+            "found": False,
+            "balance_pass": False,
+            "summary_diff": [],
+        }
+    pred_summary = Summary.model_validate(target["summary"])
+    summary_diff = compare_summary(pred_summary, entry["summary"])
+    balance_pass = target["reconciliation"]["ok"]
+    return {
+        "statement_id": entry["statement_id"],
+        "found": True,
+        "balance_pass": balance_pass,
+        "summary_diff": summary_diff,
+    }
 
 
 def run_eval(etalon_path: Path) -> dict:
@@ -92,23 +113,4 @@ def run_eval(etalon_path: Path) -> dict:
             "summary_match_score": summary_score,
             "n_statements": total,
         },
-    }
-
-
-def _score_one(entry: dict, target: dict | None) -> dict:
-    if target is None:
-        return {
-            "statement_id": entry["statement_id"],
-            "found": False,
-            "balance_pass": False,
-            "summary_diff": [],
-        }
-    pred_summary = Summary.model_validate(target["summary"])
-    summary_diff = compare_summary(pred_summary, entry["summary"])
-    balance_pass = target["reconciliation"]["ok"]
-    return {
-        "statement_id": entry["statement_id"],
-        "found": True,
-        "balance_pass": balance_pass,
-        "summary_diff": summary_diff,
     }
