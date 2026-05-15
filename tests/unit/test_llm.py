@@ -10,7 +10,11 @@ def test_llm_client_reads_env(monkeypatch):
 
 
 def test_llm_client_raises_when_no_key(monkeypatch):
+    # Neutralize both process env and the .env fallback so from_env() truly
+    # sees no key. monkeypatch's setenv with empty string is treated as
+    # "unset" by the empty-key branch in LLMClient.from_env().
     monkeypatch.delenv("ZAI_API_KEY", raising=False)
+    monkeypatch.setattr("bse.llm.load_dotenv", lambda *a, **kw: False)
     import pytest
     with pytest.raises(RuntimeError, match="ZAI_API_KEY"):
         LLMClient.from_env()

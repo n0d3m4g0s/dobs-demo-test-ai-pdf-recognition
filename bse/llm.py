@@ -15,6 +15,7 @@ from typing import TypeVar
 
 import instructor
 import pymupdf
+from dotenv import load_dotenv
 from openai import AsyncOpenAI
 from pydantic import BaseModel
 
@@ -37,11 +38,13 @@ class LLMClient:
 
     @classmethod
     def from_env(cls) -> "LLMClient":
+        # Pull .env from CWD or any parent dir; existing process env wins.
+        load_dotenv(override=False)
         api_key = os.environ.get("ZAI_API_KEY")
         if not api_key:
             raise RuntimeError(
                 "ZAI_API_KEY environment variable is required. "
-                "Set it to your Z.ai API key."
+                "Set it to your Z.ai API key (in .env at repo root or in your shell)."
             )
         base_url = os.environ.get("ZAI_BASE_URL", "https://api.z.ai/api/paas/v4")
         return cls(api_key=api_key, base_url=base_url)

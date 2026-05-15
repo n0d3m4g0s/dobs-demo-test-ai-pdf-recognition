@@ -15,6 +15,7 @@ dependencies = [
   "pandas>=2.2",
   "streamlit>=1.36",
   "streamlit-pdf-viewer>=0.0.19",
+  "python-dotenv>=1.0",
 ]
 
 [project.optional-dependencies]
