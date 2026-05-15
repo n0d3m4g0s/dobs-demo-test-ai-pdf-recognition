@@ -217,6 +217,177 @@ def _is_transactions_table(table_html: str) -> bool:
     return sum(1 for t in tokens if t in headers) >= 3
 
 
+@dataclass
+class _ParsedRow:
+    """Intermediate row from the first parse pass.
+
+    `pending_recovery` marks rows where the canonical layout failed: date is
+    valid, but neither deposit nor withdrawal was extracted while cells[-1]
+    holds a plausible amount. Such rows likely had their balance column
+    dropped by OCR, shifting the amount left into the balance slot. The
+    recovery pass uses neighbouring `running_balance` anchors to back-solve
+    the missing amount and direction.
+
+    `sentinel` marks balance-only rows (BEGINNING / ENDING BALANCE): we
+    keep them out of the emitted transactions but still let them act as
+    balance anchors for recovery.
+    """
+    dt: date
+    description: str
+    deposit: Decimal | None
+    withdrawal: Decimal | None
+    running_balance: Decimal | None
+    pending_recovery: bool = False
+    sentinel: bool = False
+    # When pending_recovery, the cell that *looks* like an amount-in-balance-slot.
+    # The recovery pass will move it into deposit or withdrawal and recompute
+    # the actual running balance.
+    candidate_amount: Decimal | None = None
+
+
+def _parse_one_row(cells: list[str], year_hint: int | None) -> _ParsedRow | None:
+    """Convert one <tr>'s cells to a _ParsedRow, or None to skip the row.
+
+    Returns None when the row isn't a real transaction line (header, junk).
+    A sentinel row (BEGINNING / ENDING BALANCE) returns _ParsedRow with
+    sentinel=True so the caller can still use its running_balance as an
+    anchor without emitting a transaction.
+    """
+    if len(cells) < 4:
+        return None
+    dt = _parse_date(cells[0], year_hint)
+    if dt is None:
+        return None
+
+    if len(cells) == 5:
+        desc = cells[1]
+        deposit = _parse_amount(cells[2])
+        withdrawal = _parse_amount(cells[3])
+        running = _parse_amount(cells[4])
+        if deposit is None and withdrawal is None and running is not None:
+            # Either a sentinel (BEGINNING / ENDING BALANCE) or a broken row
+            # whose balance column got dropped by OCR. Distinguish by desc.
+            desc_upper = " ".join(c for c in cells[1:4] if c).upper()
+            if "BEGINNING BALANCE" in desc_upper or "ENDING BALANCE" in desc_upper:
+                return _ParsedRow(dt=dt, description=desc, deposit=None,
+                                  withdrawal=None, running_balance=running,
+                                  sentinel=True)
+            # Broken row: the amount-looking value in cells[-1] is the
+            # transaction amount, NOT the running balance. Description is
+            # whatever non-amount text we have in cells[1..3].
+            desc = " ".join(
+                c for c in cells[1:4]
+                if c.strip() and _parse_amount(c) is None
+            ).strip()
+            return _ParsedRow(dt=dt, description=desc, deposit=None,
+                              withdrawal=None, running_balance=None,
+                              pending_recovery=True, candidate_amount=running)
+        return _ParsedRow(dt=dt, description=desc, deposit=deposit,
+                          withdrawal=withdrawal, running_balance=running)
+
+    # Non-canonical row count: take running balance from right-most amount
+    # cell, transaction amount from the cell just before it. Direction can
+    # only be set later (we need the previous balance).
+    running = _parse_amount(cells[-1])
+    amount = _parse_amount(cells[-2]) if len(cells) >= 2 else None
+    desc_cells = cells[1:-2] if len(cells) >= 3 else []
+    desc = " ".join(c for c in desc_cells if c).strip()
+    if amount is None and running is not None:
+        return _ParsedRow(dt=dt, description=desc, deposit=None,
+                          withdrawal=None, running_balance=None,
+                          pending_recovery=True, candidate_amount=running)
+    return _ParsedRow(dt=dt, description=desc, deposit=amount,
+                      withdrawal=None, running_balance=running)
+
+
+def _recover_broken_rows(rows: list[_ParsedRow]) -> None:
+    """Second pass: back-solve missing amount + direction for broken rows.
+
+    For each contiguous block of `pending_recovery` rows, find the anchor
+    balances immediately before and after. The block must satisfy:
+        prev_balance - next_balance = Σ candidate_amounts + Σ known_amounts_between
+    where known_amounts_between is the signed delta from any non-pending
+    rows that sit inside the same anchor pair (deposits add, withdrawals
+    subtract). When the equation holds, attribute each broken row's
+    candidate_amount as a deposit or withdrawal by examining the sign of
+    `prev_balance - next_balance - known_delta` summed over the block: if
+    the block as a whole reduced the balance, all candidates are
+    withdrawals; otherwise deposits. (Mixed-direction blocks would be
+    ambiguous and require Vision fallback; left for L3 retry.)
+
+    Mutates `rows` in place. Rows where recovery fails keep
+    `pending_recovery=True` and will be filtered out by the caller.
+    """
+    n = len(rows)
+    i = 0
+    while i < n:
+        if not rows[i].pending_recovery:
+            i += 1
+            continue
+        # Found start of a broken block; scan forward to its end.
+        j = i
+        while j < n and rows[j].pending_recovery:
+            j += 1
+        # Anchor before: nearest row strictly before i with a known balance.
+        prev_balance = None
+        for k in range(i - 1, -1, -1):
+            if rows[k].running_balance is not None:
+                prev_balance = rows[k].running_balance
+                break
+        # Anchor after: nearest row at index >= j with a known balance.
+        post_balance = None
+        known_between: list[tuple[Decimal, Decimal]] = []
+        post_idx = None
+        for k in range(j, n):
+            if rows[k].running_balance is not None:
+                post_balance = rows[k].running_balance
+                post_idx = k
+                break
+        # Sum known signed deltas between the block and the post anchor
+        # (exclusive of the broken rows themselves, inclusive of the post
+        # anchor row's own dep/wd which contribute to its balance).
+        if post_idx is not None:
+            for k in range(j, post_idx + 1):
+                dep = rows[k].deposit or Decimal(0)
+                wd = rows[k].withdrawal or Decimal(0)
+                if dep or wd:
+                    known_between.append((dep, wd))
+        if prev_balance is None or post_balance is None:
+            # Can't anchor on both sides; leave block unresolved.
+            i = j
+            continue
+        # known signed delta from non-broken rows after the block
+        known_delta = sum(
+            (d - w for d, w in known_between), Decimal(0)
+        )
+        # Net change the broken block must account for:
+        # post_balance = prev_balance + Σ broken_signed + known_delta
+        # => Σ broken_signed = post_balance - prev_balance - known_delta
+        broken_net = post_balance - prev_balance - known_delta
+        broken_sum_abs = sum(
+            (r.candidate_amount for r in rows[i:j] if r.candidate_amount is not None),
+            Decimal(0),
+        )
+        # All-deposit block (broken_net positive) or all-withdrawal block
+        # (broken_net negative)? Verify magnitudes match within 0.01.
+        if abs(abs(broken_net) - broken_sum_abs) <= Decimal("0.01"):
+            direction = "deposit" if broken_net > 0 else "withdrawal"
+            running = prev_balance
+            for r in rows[i:j]:
+                amt = r.candidate_amount or Decimal(0)
+                if direction == "deposit":
+                    r.deposit = amt
+                    running = running + amt
+                else:
+                    r.withdrawal = amt
+                    running = running - amt
+                r.running_balance = running
+                r.pending_recovery = False
+                r.candidate_amount = None
+        # else: ambiguous (e.g. mixed-direction block). Leave for caller.
+        i = j
+
+
 def _parse_transactions_table(
     table_html: str, year_hint: int | None,
 ) -> list[Transaction]:
@@ -225,90 +396,39 @@ def _parse_transactions_table(
     Canonical column order (Ixonia layout):
         Date | Description | Deposits | Withdrawals | Balance
 
-    When OCR misaligns cells (e.g. a description containing a long ACH
-    reference number gets split into two <td>'s), we recover by anchoring
-    on the last two cells: the right-most cell with a real money-looking
-    value is the running balance, and the cell just before it is the
-    transaction amount (deposit OR withdrawal — decided by whether the
-    balance grew vs. the previous row). Rows without a valid date are
-    skipped (header rows, "BEGINNING BALANCE" sentinel rows etc.).
+    Two-pass: first the canonical cell-by-cell parse, marking any
+    OCR-misaligned rows as `pending_recovery`. Second pass uses
+    balance-arithmetic between surrounding anchor rows to back-solve the
+    missing amount and direction. See `_recover_broken_rows`.
     """
     soup = BeautifulSoup(table_html, "lxml")
-    out: list[Transaction] = []
-    prev_balance: Decimal | None = None
+    parsed: list[_ParsedRow] = []
     for tr in soup.find_all("tr"):
         cells = [td.get_text(" ", strip=True) for td in tr.find_all(["td", "th"])]
-        if len(cells) < 4:
+        row = _parse_one_row(cells, year_hint)
+        if row is None:
+            # Header / junk row breaks the running-balance chain. Insert a
+            # synthetic separator that has running_balance=None so the
+            # recovery anchor search won't cross it. Achieved implicitly
+            # by simply skipping (recovery uses nearest known balance,
+            # which is what we want).
             continue
-        dt = _parse_date(cells[0], year_hint)
-        if dt is None:
-            # Could be a header row; reset running-balance anchor and continue.
-            prev_balance = None
-            continue
+        parsed.append(row)
 
-        # Canonical 5-cell layout: date | desc | dep | wd | bal
-        if len(cells) == 5:
-            desc = cells[1]
-            deposit = _parse_amount(cells[2])
-            withdrawal = _parse_amount(cells[3])
-            running = _parse_amount(cells[4])
-            # If canonical parse failed to find an amount but the row has
-            # both a running balance and at least one non-empty middle cell
-            # holding a reference-like string, fall back to anchor recovery
-            # (some OCR rows shift the "Description" column into the
-            # "Deposits" slot when descriptions contain long numbers).
-            if (deposit is None and withdrawal is None
-                    and running is not None
-                    and any(cells[i].strip() for i in (2, 3))):
-                amount = None
-                for cand in (cells[3], cells[2]):
-                    if (amt := _parse_amount(cand)) is not None:
-                        amount = amt
-                        break
-                if amount is not None and prev_balance is not None:
-                    if running >= prev_balance:
-                        deposit = amount
-                    else:
-                        withdrawal = amount
-                # Description = anything in cells[1..3] that isn't an amount.
-                desc = " ".join(
-                    c for c in cells[1:4]
-                    if c.strip() and _parse_amount(c) is None
-                ).strip()
-        else:
-            # Anchor-based recovery: take running balance from the
-            # right-most amount-looking cell, and amount from the cell
-            # just before it.
-            running = _parse_amount(cells[-1])
-            amount_cell = cells[-2] if len(cells) >= 2 else ""
-            amount = _parse_amount(amount_cell)
-            # Description = everything between date and amount.
-            desc_cells = cells[1:-2] if len(cells) >= 3 else []
-            desc = " ".join(c for c in desc_cells if c).strip()
-            deposit, withdrawal = None, None
-            if amount is not None:
-                # Decide deposit vs withdrawal by running-balance direction.
-                if prev_balance is not None and running is not None:
-                    if running >= prev_balance:
-                        deposit = amount
-                    else:
-                        withdrawal = amount
-                else:
-                    # No anchor yet — leave the amount unclassified.
-                    # The reconciliation loop will surface this.
-                    deposit = amount
+    _recover_broken_rows(parsed)
 
-        # Drop pure-balance lines (no deposit AND no withdrawal but with a
-        # running balance) — these are the "BEGINNING BALANCE" / "Ending
-        # Balance" sentinel rows.
-        if deposit is None and withdrawal is None and running is not None:
-            prev_balance = running
+    out: list[Transaction] = []
+    for r in parsed:
+        if r.sentinel:
             continue
-        if running is not None:
-            prev_balance = running
+        # Drop rows where recovery failed (still pending_recovery and no
+        # amount on either side). Reconciliation will flag the gap.
+        if r.pending_recovery and r.deposit is None and r.withdrawal is None:
+            continue
         out.append(Transaction(
-            date=dt, description=desc.strip(),
-            deposit=deposit, withdrawal=withdrawal, running_balance=running,
+            date=r.dt, description=r.description.strip(),
+            deposit=r.deposit, withdrawal=r.withdrawal,
+            running_balance=r.running_balance,
         ))
     return out
 
@@ -340,7 +460,11 @@ def extract_transactions_from_html(
             txs.append(t)
     if not found_any:
         return None
-    txs.sort(key=lambda t: (t.date, t.running_balance if t.running_balance is not None else Decimal(0)))
+    # Stable-sort by date only. Within a date we preserve OCR's reading
+    # order, which already matches the printed statement order. Sorting by
+    # running_balance breaks ties wrong: balances fall during a stretch of
+    # withdrawals, so ascending-balance order is reverse chronological.
+    txs.sort(key=lambda t: t.date)
     logger.info("extract_transactions_from_html: %d transactions across %d table(s)", len(txs), len(tables))
     return txs
 

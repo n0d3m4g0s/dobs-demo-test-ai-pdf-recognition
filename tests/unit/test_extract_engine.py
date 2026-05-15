@@ -313,3 +313,131 @@ def test_extract_transactions_from_html_skips_non_transaction_table():
     span = StatementSpan(pages=[page])
     # No header tokens (date/description/deposit/...): returns None.
     assert extract_transactions_from_html(span) is None
+
+
+def test_extract_transactions_from_html_recovers_dropped_balance_column():
+    """OCR sometimes drops the balance cell, shifting the amount into the
+    balance slot. The recovery pass should use the surrounding running
+    balances to infer the missing amount and direction (deposit/withdrawal).
+
+    Synthetic scenario mirrors the Ixonia Apr 24 Apr 24 break:
+    - row N-1 balance:   1000.00
+    - row N (broken):    desc only, amount-in-balance-slot = 100.00
+    - row N+1 balance:   850.00, with explicit wd=50.00
+    => row N must be inferred as withdrawal=100.00 (1000 - 100 - 50 = 850).
+    """
+    page_text = (
+        '<table><thead><tr><th>Date</th><th>Description</th><th>Deposits</th>'
+        '<th>Withdrawals</th><th>Balance</th></tr></thead><tbody>'
+        # anchor row before break: balance=1000.00, wd=200.00
+        '<tr><td>Apr 24</td><td>ANCHOR PRE</td><td></td><td>200.00</td>'
+        '<td>1,000.00</td></tr>'
+        # broken row: OCR dropped balance cell, so wd=100.00 lives where
+        # balance "should" be; deposits AND withdrawals slots are empty.
+        '<tr><td>Apr 24</td><td>BROKEN DESC PAYABLES 1452496195</td>'
+        '<td></td><td></td><td>100.00</td></tr>'
+        # next anchor: balance=850.00, wd=50.00
+        '<tr><td>Apr 24</td><td>ANCHOR POST</td><td></td><td>50.00</td>'
+        '<td>850.00</td></tr>'
+        "</tbody></table>"
+    )
+    page = Page(number=1, text=page_text, words=[], source="ocr", confidence=0.85)
+    span = StatementSpan(pages=[page], period_start=date(2025, 4, 1),
+                         period_end=date(2025, 4, 30))
+    txs = extract_transactions_from_html(span)
+    assert txs is not None
+    assert len(txs) == 3
+    broken = txs[1]
+    assert broken.deposit is None
+    assert broken.withdrawal == Decimal("100.00")
+    assert broken.running_balance == Decimal("900.00")  # 1000 - 100
+    assert "BROKEN DESC" in broken.description
+
+
+def test_extract_transactions_from_html_recovers_dropped_balance_as_deposit():
+    """Same recovery but the broken row is a deposit (balance grew)."""
+    page_text = (
+        '<table><thead><tr><th>Date</th><th>Description</th><th>Deposits</th>'
+        '<th>Withdrawals</th><th>Balance</th></tr></thead><tbody>'
+        '<tr><td>Apr 24</td><td>ANCHOR PRE</td><td></td><td>0.00</td>'
+        '<td>1,000.00</td></tr>'
+        # broken: amount-in-balance-slot, no dep/wd, but balance grows
+        '<tr><td>Apr 24</td><td>INCOMING WIRE</td><td></td><td></td>'
+        '<td>500.00</td></tr>'
+        '<tr><td>Apr 24</td><td>ANCHOR POST</td><td></td><td>0.00</td>'
+        '<td>1,500.00</td></tr>'
+        "</tbody></table>"
+    )
+    page = Page(number=1, text=page_text, words=[], source="ocr", confidence=0.85)
+    span = StatementSpan(pages=[page], period_start=date(2025, 4, 1),
+                         period_end=date(2025, 4, 30))
+    txs = extract_transactions_from_html(span)
+    assert txs is not None
+    assert len(txs) == 3
+    broken = txs[1]
+    assert broken.deposit == Decimal("500.00")
+    assert broken.withdrawal is None
+    assert broken.running_balance == Decimal("1500.00")
+
+
+def test_extract_transactions_from_html_recovers_two_consecutive_broken_rows():
+    """Two broken rows in a row: their amounts must sum to (prev - next)
+    and recovery should still attribute each amount correctly because the
+    individual values are unambiguous (the OCR'd "balance" slot already
+    holds each row's amount).
+
+    Mirrors the actual Ixonia Apr 24 break exactly.
+    """
+    page_text = (
+        '<table><thead><tr><th>Date</th><th>Description</th><th>Deposits</th>'
+        '<th>Withdrawals</th><th>Balance</th></tr></thead><tbody>'
+        '<tr><td>Apr 24</td><td>ANCHOR PRE</td><td></td><td>0.00</td>'
+        '<td>527,271.88</td></tr>'
+        '<tr><td>Apr 24</td><td>HANNA</td><td>PAYABLES 1452496195</td><td></td>'
+        '<td>10,421.06</td></tr>'
+        '<tr><td>Apr 24</td><td></td><td>PAYABLES 1452496195</td><td></td>'
+        '<td>20,201.15</td></tr>'
+        '<tr><td>Apr 24</td><td>ANCHOR POST</td><td></td><td>39,381.32</td>'
+        '<td>457,268.35</td></tr>'
+        "</tbody></table>"
+    )
+    page = Page(number=1, text=page_text, words=[], source="ocr", confidence=0.85)
+    span = StatementSpan(pages=[page], period_start=date(2025, 4, 1),
+                         period_end=date(2025, 4, 30))
+    txs = extract_transactions_from_html(span)
+    assert txs is not None
+    assert len(txs) == 4
+    # Recovered withdrawals
+    recovered = [t for t in txs if "PAYABLES" in t.description]
+    assert len(recovered) == 2
+    assert recovered[0].withdrawal == Decimal("10421.06")
+    assert recovered[1].withdrawal == Decimal("20201.15")
+    # Balance arithmetic must close
+    total_wd = sum(t.withdrawal or Decimal(0) for t in txs)
+    assert (Decimal("527271.88") - total_wd) == Decimal("457268.35")
+
+
+def test_extract_transactions_from_html_skips_recovery_when_ambiguous():
+    """If we can't find a balance anchor after the broken row, leave the
+    row with no inferred amount (will surface via reconciliation.ok=False).
+    """
+    page_text = (
+        '<table><thead><tr><th>Date</th><th>Description</th><th>Deposits</th>'
+        '<th>Withdrawals</th><th>Balance</th></tr></thead><tbody>'
+        '<tr><td>Apr 24</td><td>ANCHOR PRE</td><td></td><td>0.00</td>'
+        '<td>1,000.00</td></tr>'
+        # broken row with no post-anchor: arithmetic is undefined
+        '<tr><td>Apr 24</td><td>BROKEN</td><td></td><td></td>'
+        '<td>100.00</td></tr>'
+        "</tbody></table>"
+    )
+    page = Page(number=1, text=page_text, words=[], source="ocr", confidence=0.85)
+    span = StatementSpan(pages=[page], period_start=date(2025, 4, 1),
+                         period_end=date(2025, 4, 30))
+    txs = extract_transactions_from_html(span)
+    # broken row should NOT be silently emitted with a wrong direction;
+    # either omitted, or emitted with deposit=withdrawal=None.
+    assert txs is not None
+    broken = [t for t in txs if t.description == "BROKEN"]
+    if broken:
+        assert broken[0].deposit is None and broken[0].withdrawal is None
