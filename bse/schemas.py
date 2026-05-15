@@ -96,6 +96,12 @@ class Statement(BaseModel):
 
     @model_validator(mode="after")
     def _reconcile(self) -> Self:
+        # If the caller has already acknowledged a reconciliation failure
+        # (reconciliation.ok=False after exhausted retries), don't re-raise on
+        # re-validation. The Statement is intentionally surfaced with the
+        # mismatch flagged in its reconciliation field.
+        if not self.reconciliation.ok:
+            return self
         deposits = sum(
             (t.deposit for t in self.transactions if t.deposit is not None),
             Decimal(0),

@@ -136,7 +136,13 @@ _MONTH_MAP = {
 
 
 def _parse_amount(cell: str) -> Decimal | None:
-    """Parse '1,809.28' / '$1,809.28' / '(20.50)' / '' into Decimal."""
+    """Parse '1,809.28' / '$1,809.28' / '(20.50)' / '' into Decimal.
+
+    Returns None when the cell is empty, malformed, or the parsed value
+    looks like a misaligned column artifact (e.g. an ACH reference number
+    of 10+ digits pretending to be a dollar amount). Sanity threshold is
+    $100M — well above any real bank-statement transaction we expect.
+    """
     s = (cell or "").strip()
     if not s:
         return None
@@ -144,12 +150,20 @@ def _parse_amount(cell: str) -> Decimal | None:
     negative = s.startswith("(") and s.endswith(")")
     if negative:
         s = s[1:-1]
+    # Reject strings that look like reference numbers: lots of digits and
+    # no decimal point. Real US bank statements always print cents.
+    digits = sum(c.isdigit() for c in s)
+    has_dot = "." in s
+    if digits >= 8 and not has_dot:
+        return None
     clean = _AMOUNT_RE.sub("", s)
     if not clean or clean in ("-", "."):
         return None
     try:
         v = Decimal(clean)
     except (InvalidOperation, ValueError):
+        return None
+    if abs(v) > Decimal("100_000_000"):
         return None
     return -v if negative else v
 

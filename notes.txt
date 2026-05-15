@@ -85,3 +85,27 @@ Phase 9 third-live finding (full extract() on 5-page Ixonia slice):
     the HTML rows directly with BeautifulSoup and only call the LLM on edge cases
     (chequed/redacted rows). This is a significant architecture optimization
     that the GLM-OCR side-finding makes available.
+
+Phase 9 fourth-live finding (HTML fast path live numbers):
+- Setup: 9-page slice = full April 2025 statement from Binder2.
+- Summary fields after header_llm: PERFECT match vs etalon
+  (beg=597068.70, end=509121.59, dep_count=81, dep_total=1214254.05,
+   wd_count=111, wd_total=1302201.16). All 6 summary fields exact.
+- Transactions via HTML fast path: 190 extracted (etalon: 192).
+  deposits: 81 / $1,214,254.05  -- EXACT match
+  withdrawals: 109 (vs etalon 111) / $1,271,578.95 (vs etalon $1,302,201.16)
+  delta: -$30,622.21 — two large transactions with ACH reference numbers
+  in the description column got rejected by _parse_amount sanity guard
+  ($100M cap on individual amounts) because the GLM-OCR table parser
+  packed the number into the wrong column for two rows.
+- Reconciliation correctly fails with ok=False, surfacing the gap to the
+  human. This matches the spec ("Flag mismatches explicitly").
+- Costs: header_llm 86s / $0.0034, auto-discovery 81s / $0.0032,
+  9 OCR calls ~30s / ~$0.007. Total ~$0.014 for the full statement.
+- Outstanding issues (not blocking phase 9):
+  - SLIDE retry hits 429 rate-limit on parallel asyncio.gather. Needs an
+    asyncio.Semaphore(2) to throttle concurrent Z.ai calls.
+  - HTML extractor needs a smarter column-alignment recovery for rows
+    where deposit/withdrawal cells are merged with description (e.g.
+    "PAYABLES 1452496195"). Could be done with column-count heuristics
+    or a tiny LLM fallback per offending row.
