@@ -53,6 +53,15 @@ def _extract_fn(pdf_path: str) -> dict | list[dict]:
 
 
 def _find_target(extracted, account_last4: str, period_start: str) -> dict | None:
+    """Locate the extracted statement that matches the etalon entry.
+
+    First tries exact (last4, period_start) match. If none found, falls
+    back to a period-only match when extracted's last4 is missing (None)
+    AND there is exactly one extracted statement with that period — this
+    handles cases where OCR redacted the account number entirely and our
+    segmentation left last4=None. We do NOT match across two known but
+    different last4 values: mismatched accounts stay unfound.
+    """
     if isinstance(extracted, dict):
         candidates = [extracted]
     else:
@@ -61,6 +70,13 @@ def _find_target(extracted, account_last4: str, period_start: str) -> dict | Non
         if (str(s["account"].get("account_last4")) == account_last4
                 and str(s["account"]["period"]["start"]) == period_start):
             return s
+    same_period_blank_last4 = [
+        s for s in candidates
+        if str(s["account"]["period"]["start"]) == period_start
+        and s["account"].get("account_last4") in (None, "")
+    ]
+    if len(same_period_blank_last4) == 1:
+        return same_period_blank_last4[0]
     return None
 
 

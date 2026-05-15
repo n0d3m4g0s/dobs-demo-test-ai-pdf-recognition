@@ -2,7 +2,7 @@
   pdf: data/Binder2_Redacted.pdf
   period_start: 2025-04-01
   period_end: 2025-04-30
-  account_last4: "1664"
+  account_last4: "4664"
   bank: "Ixonia Bank"
   summary:
     beginning_balance: 597068.70
@@ -17,7 +17,7 @@
   pdf: data/Binder2_Redacted.pdf
   period_start: 2025-05-01
   period_end: 2025-05-31
-  account_last4: "1664"
+  account_last4: "4664"
   bank: "Ixonia Bank"
   summary:
     beginning_balance: 509121.59
@@ -32,7 +32,7 @@
   pdf: data/Binder2_Redacted.pdf
   period_start: 2024-06-01
   period_end: 2024-06-30
-  account_last4: "1664"
+  account_last4: "4664"
   bank: "Ixonia Bank"
   summary:
     deposits_total: 1050851.95

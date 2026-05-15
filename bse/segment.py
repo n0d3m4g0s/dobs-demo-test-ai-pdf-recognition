@@ -18,7 +18,9 @@ _BEGIN_RE = re.compile(r"beginning balance as of\s+(\d{1,2}/\d{1,2}/\d{4})", re.
 _END_RE = re.compile(r"ending balance as of\s+(\d{1,2}/\d{1,2}/\d{4})", re.IGNORECASE)
 # Trailing \b prevents capturing the first 3-4 digits of a longer number
 # (e.g. an inline balance like "account 100000" — without \b this would
-# match "1000" as a phantom last4).
+# match "1000" as a phantom last4). We accept 3 or 4 digits because some
+# OCR runs lose the leading digit, but downstream code should always
+# prefer the 4-digit form when both are present.
 _ACCT_RE = re.compile(r"account(?:\s+number)?[:\s]*[*X]*(\d{3,4})\b", re.IGNORECASE)
 _PAGE_OF_RE = re.compile(r"page\s+(\d+)\s+of\s+(\d+)", re.IGNORECASE)
 _PAGE_RE = re.compile(r"\bpage\s+(\d+)\b", re.IGNORECASE)
@@ -122,22 +124,58 @@ def segment_by_anchors(doc: Document) -> list[StatementSpan]:
         current_start = None
         current_end = None
 
+    # Per-span majority-vote on account_last4: prefer 4-digit captures, and
+    # within those pick the most common across all pages of the span. This
+    # is robust to noisy 3-digit OCR hits (typical artifacts when the
+    # leading digit was clipped by the redaction stamp).
+    last4_votes: list[str] = []
+    document_4digit_votes: list[str] = []
+
+    def _flush_local() -> None:
+        nonlocal last4_votes
+        # Pick best last4 from the votes accumulated for this span.
+        four_digit = [v for v in last4_votes if len(v) == 4]
+        chosen: str | None = None
+        from collections import Counter
+        if four_digit:
+            chosen = Counter(four_digit).most_common(1)[0][0]
+            document_4digit_votes.extend(four_digit)
+        elif last4_votes:
+            # No 4-digit captures in this span. If the document has seen
+            # a dominant 4-digit last4 in earlier spans (same client),
+            # use that — the 3-digit hits are almost certainly an OCR
+            # artifact of the same account.
+            if document_4digit_votes:
+                dominant = Counter(document_4digit_votes).most_common(1)[0][0]
+                three_digit = [v for v in last4_votes if len(v) == 3]
+                # Accept the dominant 4-digit only if its suffix matches
+                # one of the 3-digit captures (e.g. "664" inside "4664").
+                if any(dominant.endswith(t) for t in three_digit):
+                    chosen = dominant
+                else:
+                    chosen = Counter(last4_votes).most_common(1)[0][0]
+            else:
+                chosen = Counter(last4_votes).most_common(1)[0][0]
+        nonlocal current_account
+        if chosen is not None:
+            current_account = chosen
+        last4_votes = []
+        _flush()
+
     for page, anc in zip(doc.pages, anchors):
         opens_new = (
             anc.beginning_balance_date is not None
             or (anc.page_index == 1 and current_pages)
         )
         if opens_new:
-            _flush()
+            _flush_local()
             current_start = anc.beginning_balance_date
-        if anc.account_last4 and (
-            current_account is None or len(anc.account_last4) > len(current_account)
-        ):
-            current_account = anc.account_last4
+        if anc.account_last4:
+            last4_votes.append(anc.account_last4)
         if anc.ending_balance_date:
             current_end = anc.ending_balance_date
         current_pages.append(page)
-    _flush()
+    _flush_local()
     return spans
 
 

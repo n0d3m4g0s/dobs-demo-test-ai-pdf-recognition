@@ -120,7 +120,21 @@ class StatementExtractionAgent:
                 total_extraction_seconds=time.monotonic() - started,
                 total_cost_usd=0.0,
             )
-        statements = await asyncio.gather(*(self.extract_fn(s) for s in spans))
+        # Throttle parallel statement extraction. Each statement triggers
+        # at least a header_llm call; 10 parallel headers blow past Z.ai
+        # free-tier rate limits and trigger long 429-backoff cascades.
+        # The semaphore here is process-scoped and small enough that the
+        # underlying chat_structured semaphore (BSE_LLM_MAX_CONCURRENCY)
+        # stays the binding limit on requests-in-flight.
+        import os
+        max_par = int(os.environ.get("BSE_STATEMENT_CONCURRENCY", "2"))
+        sem = asyncio.Semaphore(max_par)
+
+        async def _run_one(span):
+            async with sem:
+                return await self.extract_fn(span)
+
+        statements = await asyncio.gather(*(_run_one(s) for s in spans))
         return ExtractionResult(
             statements=list(statements),
             bundle=len(statements) > 1,
