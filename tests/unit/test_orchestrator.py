@@ -79,3 +79,43 @@ def test_extract_returns_list_for_bundle(text_pdf_path: Path, monkeypatch):
     out = bse.extract(text_pdf_path)
     assert isinstance(out, list)
     assert len(out) == 2
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_unreadable_via_empty_segments(
+    text_pdf_path: Path, monkeypatch,
+):
+    """An empty segmentation result yields a single sentinel unreadable Statement."""
+    from bse import orchestrator
+
+    async def empty_segment(doc, llm_fallback=None):
+        return []
+
+    monkeypatch.setattr("bse.orchestrator.segment_bundle", empty_segment)
+    agent = StatementExtractionAgent.for_test(per_statement=_stub_extract)
+    result = await agent.run(text_pdf_path)
+    assert len(result.statements) == 1
+    assert result.bundle is False
+    assert result.statements[0].reconciliation.ok is False
+    assert result.statements[0].reconciliation.reason == "document unreadable"
+
+
+def test_extract_returns_sentinel_dict_for_unreadable_document(
+    text_pdf_path: Path, monkeypatch,
+):
+    """The public extract() returns a dict with reconciliation.ok=False."""
+    import bse
+    from bse import orchestrator
+
+    async def empty_segment(doc, llm_fallback=None):
+        return []
+
+    monkeypatch.setattr("bse.orchestrator.segment_bundle", empty_segment)
+    monkeypatch.setattr(
+        "bse._make_agent",
+        lambda: StatementExtractionAgent.for_test(per_statement=_stub_extract),
+    )
+    out = bse.extract(text_pdf_path)
+    assert isinstance(out, dict)
+    assert out["reconciliation"]["ok"] is False
+    assert out["reconciliation"]["reason"] == "document unreadable"

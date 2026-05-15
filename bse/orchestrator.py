@@ -12,6 +12,8 @@ import asyncio
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from datetime import date
+from decimal import Decimal
 from pathlib import Path
 
 from pydantic import BaseModel
@@ -22,11 +24,21 @@ from bse.ingest import ingest_document
 from bse.llm import LLMClient, chat_structured
 from bse.schemas import (
     Account, BankConfig, BankConfigCandidate, Document, ExtractionResult,
-    Page, SegmentationResult, Statement, StatementSpan, Summary, Transaction,
+    Page, Period, Reconciliation, SegmentationResult, Statement, StatementSpan,
+    Summary, Transaction,
 )
 from bse.segment import segment_bundle
 
 ExtractFn = Callable[[StatementSpan], Awaitable[Statement]]
+
+
+class _HeaderResponse(BaseModel):
+    account: Account
+    summary: Summary
+
+
+class _WindowResponse(BaseModel):
+    transactions: list[Transaction]
 
 
 @dataclass
@@ -52,6 +64,10 @@ class StatementExtractionAgent:
         self, pdf_path: Path | str, txt_path: Path | str | None = None,
     ) -> ExtractionResult:
         pdf_path = Path(pdf_path)
+        # txt_path: reserved for the optional external OCR text from the assignment.
+        # Currently ingest_document re-runs PyMuPDF; wiring txt_path through is
+        # deferred to a future iteration since the cascade handles OCR internally.
+        _ = txt_path
         started = time.monotonic()
         doc = ingest_document(pdf_path, cache_dir=self.cache_dir)
         configs = load_bank_configs(self.bank_config_dir)
@@ -63,7 +79,39 @@ class StatementExtractionAgent:
                     doc.pages, llm_call=self.llm_autodiscover,
                     out_dir=self.bank_config_dir / "_autodiscovered",
                 )
+        # TODO(Phase 8+): thread bank_cfg through to extract_fn so per-statement
+        # extraction can use bank-specific prompt hints. Currently the auto-discovered
+        # config is loaded for future use but extract_statement is called with bank_config=None.
         spans = await segment_bundle(doc, llm_fallback=self.llm_segmenter)
+        if not spans:
+            # Fully unreadable input: surface a sentinel "unreadable" statement
+            # instead of returning an empty result. Caller can check
+            # reconciliation.ok and reason to react.
+            sentinel = Statement.unvalidated(
+                account=Account(
+                    bank=None, account_last4=None,
+                    period=Period(start=date.today(), end=date.today()),
+                ),
+                summary=Summary(
+                    beginning_balance=Decimal(0), ending_balance=Decimal(0),
+                    deposits_total=Decimal(0), deposits_count=0,
+                    withdrawals_total=Decimal(0), withdrawals_count=0,
+                ),
+                transactions=[],
+                reconciliation=Reconciliation(
+                    ok=False, delta=Decimal(0), iterations=0,
+                    reason="document unreadable",
+                ),
+                confidence=0.0,
+            )
+            return ExtractionResult(
+                statements=[sentinel],
+                bundle=False,
+                document_md5=doc.md5,
+                total_pages=len(doc.pages),
+                total_extraction_seconds=time.monotonic() - started,
+                total_cost_usd=0.0,
+            )
         statements = await asyncio.gather(*(self.extract_fn(s) for s in spans))
         return ExtractionResult(
             statements=list(statements),
@@ -80,22 +128,15 @@ def make_live_agent(cache_dir: Path | None = None) -> StatementExtractionAgent:
     client = LLMClient.from_env()
 
     async def header_llm(prompt: str) -> tuple[Account, Summary]:
-        class _H(BaseModel):
-            account: Account
-            summary: Summary
-
         h, _ = await chat_structured(
-            client, response_model=_H,
+            client, response_model=_HeaderResponse,
             messages=[{"role": "user", "content": prompt}],
         )
         return h.account, h.summary
 
     async def window_llm(prompt: str) -> list[Transaction]:
-        class _W(BaseModel):
-            transactions: list[Transaction]
-
         w, _ = await chat_structured(
-            client, response_model=_W,
+            client, response_model=_WindowResponse,
             messages=[{"role": "user", "content": prompt}],
         )
         return w.transactions
