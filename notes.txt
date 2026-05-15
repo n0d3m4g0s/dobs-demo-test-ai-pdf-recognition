@@ -41,3 +41,47 @@ Phase 9 first-live-call findings (GLM-OCR via zai-sdk layout_parsing):
   - LayoutDetail.label propagates upstream: L2 segment_bundle benefits from "table" labels
     to find the section_anchors; L3 can use "table" region content directly as already-split rows.
   - vision_page_via_api stays as final-resort fallback (GLM-4.6V via chat-completions).
+
+Phase 9 second-live finding (Mode.JSON works, TOOLS doesn't on Z.ai):
+- Instructor's Mode.TOOLS sends tool_choice as {type:"function", function:{name:"P1"}}.
+  Z.ai returns 1210 "Invalid API parameter". Plain {tool_choice:"required"} works
+  via raw API but instructor doesn't expose that path directly.
+- Switched to Mode.JSON: instructor puts the JSON Schema in the system prompt and
+  validates on the client. Pydantic retry-on-ValidationError still works.
+- Verified end-to-end on a synthetic 1-page reportlab statement: extract() returns
+  account + summary + 3 transactions with source_bbox per row (from text-layer),
+  reconciliation.ok=True, delta=0. 114s wall-clock for the synthetic case
+  (one header_llm + one SLIDE window window_llm call).
+- Estimated cost for full Ixonia bundle (99 raster pages):
+  - OCR: 99 * ~2200 tokens = ~$0.007
+  - 10 statements x (1 header_llm + ~3-10 window_llm windows) = ~50 LLM calls
+  - assuming ~2K tokens per call, $0.30/$0.90 per 1M = ~$0.05-$0.10
+  - total: ~$0.10 / bundle. Time: probably 5-15 minutes on first cached pass.
+
+Phase 9 third-live finding (full extract() on 5-page Ixonia slice):
+- Per-page OCR works in isolation: 5 pages = 66s total (5.7/3.4/23.5/21.9/11.6 seconds each).
+  Page 1 has Balance Summary + Apr 01-02 transactions as <table>. Pages 3-5 are
+  "MISCELLANEOUS DEBITS & CREDITS (Continued)" tables of transactions.
+- Full `bse.extract()` on the same 5-page slice hung 18+ minutes without printing
+  any output. Killed at exit 144 (SIGTERM). The Python process stayed in 'S'
+  (sleeping in IO/blocking call) with near-zero CPU. Most likely: a single
+  chat_structured() request is taking minutes or being retried repeatedly because
+  the SLIDE prompt embeds the full multi-page table text (~16KB) and instructor
+  retries on Pydantic ValidationError.
+- The investigation is not finished. Suspected root causes (ranked):
+  1. extract_transactions feeds the WHOLE concatenated page text to slide_windows,
+     which on 4 OCR'd pages with HTML <table> embedded becomes very long and
+     window_llm calls run out of token budget (silently — no progress shown).
+  2. Reconcile retry max_retries=2 multiplies the wait if each window's first
+     attempt returns malformed JSON.
+  3. No global timeout on extract(): a stuck single HTTP call blocks the whole
+     pipeline indefinitely.
+- Action items for next session:
+  - Add an asyncio timeout per LLM call (~60s) and per extract() (~10min).
+  - Capture intermediate progress in .cache/runs/<md5>.jsonl (Phase 10 logging
+    will do this anyway).
+  - Consider that when OCR returns <table> HTML for the transactions region,
+    the L3 extract_transactions pipeline is mostly redundant — we could parse
+    the HTML rows directly with BeautifulSoup and only call the LLM on edge cases
+    (chequed/redacted rows). This is a significant architecture optimization
+    that the GLM-OCR side-finding makes available.
