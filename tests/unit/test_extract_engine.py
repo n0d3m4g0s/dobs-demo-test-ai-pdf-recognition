@@ -417,6 +417,60 @@ def test_extract_transactions_from_html_recovers_two_consecutive_broken_rows():
     assert (Decimal("527271.88") - total_wd) == Decimal("457268.35")
 
 
+def test_extract_summary_from_html_parses_balance_summary_table():
+    """The Balance Summary block in OCR HTML carries every summary field
+    we need: beginning / ending balance and deposit / withdrawal totals
+    with their counts. Parse it deterministically — the LLM is only a
+    fallback when this regex pass fails."""
+    from bse.extract_engine import extract_summary_from_html
+    page_text = (
+        "## Balance Summary\n\n"
+        '<table border="1">'
+        '<tr><td>Beginning Balance as of 04/01/2025</td><td>$597,068.70</td></tr>'
+        '<tr><td>+ Deposits and Credits(81)</td><td>$1,214,254.05</td></tr>'
+        '<tr><td>- Withdrawals and Debits(111)</td><td>$1,302,201.16</td></tr>'
+        '<tr><td>Ending Balance as of 04/30/2025</td><td>$509,121.59</td></tr>'
+        '</table>'
+    )
+    page = Page(number=1, text=page_text, words=[], source="ocr", confidence=0.85)
+    span = StatementSpan(pages=[page])
+    s = extract_summary_from_html(span)
+    assert s is not None
+    assert s.beginning_balance == Decimal("597068.70")
+    assert s.ending_balance == Decimal("509121.59")
+    assert s.deposits_total == Decimal("1214254.05")
+    assert s.deposits_count == 81
+    assert s.withdrawals_total == Decimal("1302201.16")
+    assert s.withdrawals_count == 111
+
+
+def test_extract_summary_from_html_handles_space_before_count():
+    """OCR sometimes adds a space: 'Deposits and Credits (81)' instead of '(81)'."""
+    from bse.extract_engine import extract_summary_from_html
+    page_text = (
+        '<table>'
+        '<tr><td>Beginning Balance as of 08/01/2024</td><td>$279,107.10</td></tr>'
+        '<tr><td>+ Deposits and Credits (83)</td><td>$1,178,227.39</td></tr>'
+        '<tr><td>- Withdrawals and Debits (88)</td><td>$939,801.97</td></tr>'
+        '<tr><td>Ending Balance as of 08/31/2024</td><td>$517,532.52</td></tr>'
+        '</table>'
+    )
+    page = Page(number=1, text=page_text, words=[], source="ocr", confidence=0.85)
+    span = StatementSpan(pages=[page])
+    s = extract_summary_from_html(span)
+    assert s is not None
+    assert s.deposits_count == 83
+    assert s.withdrawals_count == 88
+
+
+def test_extract_summary_from_html_returns_none_without_table():
+    from bse.extract_engine import extract_summary_from_html
+    page = Page(number=1, text="no summary table here", words=[],
+                source="ocr", confidence=0.85)
+    span = StatementSpan(pages=[page])
+    assert extract_summary_from_html(span) is None
+
+
 def test_extract_transactions_from_html_skips_recovery_when_ambiguous():
     """If we can't find a balance anchor after the broken row, leave the
     row with no inferred amount (will surface via reconciliation.ok=False).

@@ -457,6 +457,78 @@ def _parse_transactions_table(
     return out
 
 
+# ---- Deterministic summary extraction (Balance Summary table) --------------
+#
+# Every Ixonia statement (and many other US banks) prints a "Balance Summary"
+# block: 4 labelled rows with the beginning balance, total deposits + count,
+# total withdrawals + count, and ending balance. When OCR returns these as
+# HTML rows we can parse them directly. Keeps the public Summary fields
+# deterministic and rate-limit-proof; the LLM header path is only a backstop.
+
+_BEGIN_LABEL_RE = re.compile(r"beginning\s+balance", re.IGNORECASE)
+_END_LABEL_RE = re.compile(r"ending\s+balance", re.IGNORECASE)
+_DEP_LABEL_RE = re.compile(
+    r"deposits?\s*(?:and|&)?\s*credits?\s*\(?\s*(\d+)\s*\)?", re.IGNORECASE
+)
+_WD_LABEL_RE = re.compile(
+    r"withdrawals?\s*(?:and|&)?\s*debits?\s*\(?\s*(\d+)\s*\)?", re.IGNORECASE
+)
+
+
+def extract_summary_from_html(span: StatementSpan) -> Summary | None:
+    """Pull beginning / ending balance + deposit / withdrawal totals and
+    counts out of an OCR-emitted Balance Summary table.
+
+    Returns None when the four required signals are not all present in
+    the span. Callers should fall back to the LLM header path in that
+    case.
+    """
+    span_text = "\n".join(p.text for p in span.pages)
+    tables = re.findall(r"<table\b[^>]*>.*?</table>", span_text, re.DOTALL | re.IGNORECASE)
+    if not tables:
+        return None
+    beginning: Decimal | None = None
+    ending: Decimal | None = None
+    dep_total: Decimal | None = None
+    dep_count: int | None = None
+    wd_total: Decimal | None = None
+    wd_count: int | None = None
+    for table_html in tables:
+        soup = BeautifulSoup(table_html, "lxml")
+        for tr in soup.find_all("tr"):
+            cells = [td.get_text(" ", strip=True) for td in tr.find_all(["td", "th"])]
+            if len(cells) < 2:
+                continue
+            label = cells[0]
+            amount = _parse_amount(cells[-1])
+            if amount is None:
+                continue
+            if beginning is None and _BEGIN_LABEL_RE.search(label):
+                beginning = amount
+                continue
+            if ending is None and _END_LABEL_RE.search(label):
+                ending = amount
+                continue
+            if dep_count is None and (m := _DEP_LABEL_RE.search(label)):
+                dep_count = int(m.group(1))
+                dep_total = amount
+                continue
+            if wd_count is None and (m := _WD_LABEL_RE.search(label)):
+                wd_count = int(m.group(1))
+                wd_total = amount
+                continue
+    if None in (beginning, ending, dep_total, dep_count, wd_total, wd_count):
+        return None
+    return Summary(
+        beginning_balance=beginning,
+        ending_balance=ending,
+        deposits_total=dep_total,
+        deposits_count=dep_count,
+        withdrawals_total=wd_total,
+        withdrawals_count=wd_count,
+    )
+
+
 def extract_transactions_from_html(
     span: StatementSpan,
 ) -> list[Transaction] | None:
@@ -651,13 +723,14 @@ async def extract_statement(
         "extract_statement.start pages=%d account_last4=%s period=%s..%s",
         len(span.pages), span.account_last4, span.period_start, span.period_end,
     )
-    try:
-        header = await extract_header(span, bank_config=bank_config, llm_call=header_llm)
-    except Exception as e:
-        logger.error(
-            "extract_statement.header_failed (%s); falling back to span anchors + zero summary",
-            type(e).__name__,
-        )
+
+    # Fast path: deterministic summary from the Balance Summary table in
+    # OCR HTML. Skips header_llm entirely on Ixonia-style statements,
+    # avoiding the LLM rate-limit failure mode that erases summary
+    # information when the API is busy.
+    summary_from_html = extract_summary_from_html(span)
+    header: HeaderResult | None = None
+    if summary_from_html is not None:
         from bse.schemas import Period
         header = HeaderResult(
             account=Account(
@@ -668,12 +741,40 @@ async def extract_statement(
                     end=span.period_end or date.today(),
                 ),
             ),
-            summary=Summary(
-                beginning_balance=Decimal(0), ending_balance=Decimal(0),
-                deposits_total=Decimal(0), deposits_count=0,
-                withdrawals_total=Decimal(0), withdrawals_count=0,
-            ),
+            summary=summary_from_html,
         )
+        logger.info(
+            "extract_statement.summary_from_html beg=%s end=%s dep=%s/%d wd=%s/%d",
+            summary_from_html.beginning_balance, summary_from_html.ending_balance,
+            summary_from_html.deposits_total, summary_from_html.deposits_count,
+            summary_from_html.withdrawals_total, summary_from_html.withdrawals_count,
+        )
+    else:
+        try:
+            header = await extract_header(
+                span, bank_config=bank_config, llm_call=header_llm,
+            )
+        except Exception as e:
+            logger.error(
+                "extract_statement.header_failed (%s); falling back to span anchors + zero summary",
+                type(e).__name__,
+            )
+            from bse.schemas import Period
+            header = HeaderResult(
+                account=Account(
+                    bank=span.bank_name,
+                    account_last4=span.account_last4,
+                    period=Period(
+                        start=span.period_start or date.today(),
+                        end=span.period_end or date.today(),
+                    ),
+                ),
+                summary=Summary(
+                    beginning_balance=Decimal(0), ending_balance=Decimal(0),
+                    deposits_total=Decimal(0), deposits_count=0,
+                    withdrawals_total=Decimal(0), withdrawals_count=0,
+                ),
+            )
 
     # Overlay span's anchor-detected fields onto header.account when the LLM
     # left them blank. Anchor detection is deterministic and high-precision;
