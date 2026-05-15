@@ -60,8 +60,17 @@ class LLMClient:
         return AsyncOpenAI(api_key=self.api_key, base_url=self.base_url)
 
     def structured(self) -> instructor.AsyncInstructor:
-        """Async Instructor client in tool-calling mode (most reliable on GLM)."""
-        return instructor.from_openai(self._raw(), mode=instructor.Mode.TOOLS)
+        """Async Instructor client in JSON mode.
+
+        Z.ai's chat/completions endpoint rejects OpenAI-style
+        `tool_choice: {type: function, function: {name: ...}}` (error 1210),
+        which Instructor's Mode.TOOLS uses to force a named tool. Mode.JSON
+        instead injects the schema into the system prompt and validates the
+        returned content on the client side. The model itself returns JSON
+        in the message content; Instructor's retry-on-ValidationError still
+        works for self-correction.
+        """
+        return instructor.from_openai(self._raw(), mode=instructor.Mode.JSON)
 
 
 @dataclass
