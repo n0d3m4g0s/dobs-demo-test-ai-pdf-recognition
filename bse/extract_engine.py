@@ -441,6 +441,14 @@ def _parse_transactions_table(
         # amount on either side). Reconciliation will flag the gap.
         if r.pending_recovery and r.deposit is None and r.withdrawal is None:
             continue
+        # Drop rows where both deposit and withdrawal are zero or None and
+        # there's no real running_balance either — these are OCR artefacts
+        # (e.g. a "0.00" balance-only row that was never a transaction).
+        amt = r.deposit if r.deposit is not None else r.withdrawal
+        if (amt is None or amt == Decimal(0)) and (
+            r.running_balance is None or r.running_balance == Decimal(0)
+        ):
+            continue
         out.append(Transaction(
             date=r.dt, description=r.description.strip(),
             deposit=r.deposit, withdrawal=r.withdrawal,
