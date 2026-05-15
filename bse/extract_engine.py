@@ -632,12 +632,16 @@ def _compute_reconciliation(
     )
 
 
+VisionRepairFn = Callable[[StatementSpan, list[Transaction], Decimal], Awaitable[list[Transaction]]]
+
+
 async def extract_statement(
     span: StatementSpan,
     *,
     bank_config: BankConfig | None,
     header_llm: HeaderLLMCall,
     window_llm: WindowLLMCall,
+    vision_repair_fn: VisionRepairFn | None = None,
     window: int = 30,
     overlap: int = 4,
     max_retries: int = 2,
@@ -713,15 +717,28 @@ async def extract_statement(
     while not recon.ok and iteration < max_retries:
         iteration += 1
         logger.info("extract_statement.retry %d/%d delta=%s", iteration, max_retries, recon.delta)
-        # Retry path: if we used the deterministic HTML extractor and still
-        # didn't balance, switch to SLIDE for the retry — the LLM may pick
-        # up rows the table parser missed (e.g. visually merged rows).
-        txs = await extract_transactions(
-            span, bank_config=bank_config,
-            window_llm=_make_hinted_llm(window_llm, recon.delta),
-            window=window, overlap=overlap,
-        )
-        txs = attach_bboxes(txs, span)
+        # First retry: vision-LLM repair on the page where balance broke.
+        # The HTML extractor closes most gaps deterministically; the cases
+        # that survive are usually a row GLM-OCR dropped entirely. Vision
+        # at 300 DPI can pick it up because it re-reads the rendered page.
+        if iteration == 1 and vision_repair_fn is not None and used_html and txs:
+            try:
+                repaired = await vision_repair_fn(
+                    span, txs, header.summary.beginning_balance,
+                )
+                if repaired and len(repaired) >= len(txs):
+                    txs = attach_bboxes(repaired, span)
+            except Exception as e:
+                logger.error("vision_repair_fn failed: %s — falling through to SLIDE", e)
+        else:
+            # Second retry: SLIDE map-reduce with a reconciliation hint.
+            # Used when vision repair wasn't wired in or didn't close the gap.
+            txs = await extract_transactions(
+                span, bank_config=bank_config,
+                window_llm=_make_hinted_llm(window_llm, recon.delta),
+                window=window, overlap=overlap,
+            )
+            txs = attach_bboxes(txs, span)
         recon = _compute_reconciliation(header.summary, txs, iteration=iteration)
 
     fields = dict(

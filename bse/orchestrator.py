@@ -133,6 +133,9 @@ class StatementExtractionAgent:
 
 def make_live_agent(cache_dir: Path | None = None) -> StatementExtractionAgent:
     """Build the production agent backed by Z.ai LLM client."""
+    import base64
+
+    from bse.vision_repair import _VisionPageResult, vision_repair_span
     client = LLMClient.from_env()
 
     async def header_llm(prompt: str) -> tuple[Account, Summary]:
@@ -148,6 +151,20 @@ def make_live_agent(cache_dir: Path | None = None) -> StatementExtractionAgent:
             messages=[{"role": "user", "content": prompt}],
         )
         return w.transactions
+
+    async def _vision_page_call(png: bytes, prompt: str) -> _VisionPageResult:
+        data_url = f"data:image/png;base64,{base64.b64encode(png).decode()}"
+        messages = [
+            {"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": data_url}},
+                {"type": "text", "text": prompt},
+            ]},
+        ]
+        result, _ = await chat_structured(
+            client, response_model=_VisionPageResult,
+            messages=messages, model=client.vision_model,
+        )
+        return result
 
     async def seg_llm(pages: list[Page]) -> SegmentationResult:
         joined = "\n\n".join(f"--- page {p.number} ---\n{p.text}" for p in pages)
@@ -179,9 +196,25 @@ def make_live_agent(cache_dir: Path | None = None) -> StatementExtractionAgent:
         )
         return result
 
+    # PDF path is captured per agent.run() via a closure over the field below.
+    pdf_path_holder: dict[str, Path] = {}
+
+    async def _vision_repair_for_span(
+        span: StatementSpan, txs: list[Transaction], opening_balance,
+    ) -> list[Transaction]:
+        pdf = pdf_path_holder.get("path")
+        if pdf is None:
+            return txs
+        return await vision_repair_span(
+            span, pdf_path=pdf, extracted=txs,
+            opening_balance=opening_balance, vision_call=_vision_page_call,
+        )
+
     async def per_statement(span: StatementSpan) -> Statement:
         return await extract_statement(
-            span, bank_config=None, header_llm=header_llm, window_llm=window_llm,
+            span, bank_config=None,
+            header_llm=header_llm, window_llm=window_llm,
+            vision_repair_fn=_vision_repair_for_span,
         )
 
     # Sync OCR / vision callbacks for L1 ingest cascade. These are sync because
@@ -193,7 +226,7 @@ def make_live_agent(cache_dir: Path | None = None) -> StatementExtractionAgent:
     def _vision(pdf_path: Path, page_number: int):
         return vision_page_sync(client, pdf_path, page_number)
 
-    return StatementExtractionAgent(
+    agent = StatementExtractionAgent(
         extract_fn=per_statement,
         cache_dir=cache_dir,
         bank_config_dir=Path("configs/banks"),
@@ -202,6 +235,16 @@ def make_live_agent(cache_dir: Path | None = None) -> StatementExtractionAgent:
         ocr_fn=_ocr,
         vision_fn=_vision,
     )
+
+    # Wrap agent.run so that vision_repair_fn knows the PDF path.
+    original_run = agent.run
+
+    async def run_wrapper(pdf_path, txt_path=None):
+        pdf_path_holder["path"] = Path(pdf_path)
+        return await original_run(pdf_path, txt_path)
+
+    agent.run = run_wrapper  # type: ignore[assignment]
+    return agent
 
 
 __all__ = ["StatementExtractionAgent", "make_live_agent", "ExtractFn"]
