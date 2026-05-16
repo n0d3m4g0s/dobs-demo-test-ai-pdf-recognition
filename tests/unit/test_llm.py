@@ -5,9 +5,10 @@ from pydantic import BaseModel
 
 from bse.llm import (
     LLMClient,
-    chat_structured,
+    ZaiAsyncWrapper,
     ocr_page_via_api,
     render_page_png,
+    structured_complete,
 )
 
 
@@ -32,38 +33,159 @@ class _Demo(BaseModel):
     value: int
 
 
+# -- Fakes for async_completions polling + sync completions ----------------
+
+
 class _FakeUsage:
     prompt_tokens = 10
     completion_tokens = 5
 
 
+class _FakeMessage:
+    def __init__(self, content: str):
+        self.content = content
+
+
 class _FakeChoice:
-    def __init__(self, msg):
-        self.message = msg
+    def __init__(self, content: str):
+        self.message = _FakeMessage(content)
 
 
-class _FakeResp:
-    usage = _FakeUsage()
-    choices = [_FakeChoice(type("M", (), {"content": '{"value": 42}'})())]
+class _FakeAsyncTask:
+    def __init__(self, task_id: str = "task-1"):
+        self.id = task_id
+        self.task_status = "PROCESSING"
 
 
-class _FakeInstructor:
-    async def create_with_completion(self, **kw):
-        return _Demo(value=42), _FakeResp()
+class _FakeAsyncCompletion:
+    def __init__(self, content: str, status: str = "SUCCESS"):
+        self.task_status = status
+        self.choices = [_FakeChoice(content)]
+        self.usage = _FakeUsage()
+
+
+class _FakeAsyncCompletionsAPI:
+    """In-memory fake of client.chat.async_completions."""
+
+    def __init__(self, contents: list[str], statuses: list[str] | None = None):
+        # contents[i] is the response for the i-th task that reaches SUCCESS.
+        self._contents = list(contents)
+        # poll script: how many PROCESSING ticks before SUCCESS for each task
+        self._poll_script = statuses or ["PROCESSING", "SUCCESS"]
+        self._poll_idx = 0
+        self.create_calls: list[dict] = []
+        self._task_seq = 0
+
+    def create(self, **kw):
+        self.create_calls.append(kw)
+        self._task_seq += 1
+        self._poll_idx = 0
+        return _FakeAsyncTask(task_id=f"task-{self._task_seq}")
+
+    def retrieve_completion_result(self, task_id: str):
+        status = self._poll_script[min(self._poll_idx, len(self._poll_script) - 1)]
+        self._poll_idx += 1
+        if status == "SUCCESS":
+            # Pop the content for this task index.
+            content = self._contents.pop(0) if self._contents else "{}"
+            return _FakeAsyncCompletion(content=content, status="SUCCESS")
+        return _FakeAsyncTask(task_id=task_id)
+
+
+class _FakeChat:
+    def __init__(self, async_api):
+        self.asyncCompletions = async_api
+
+
+class _FakeZai:
+    def __init__(self, async_api):
+        self.chat = _FakeChat(async_api)
+
+
+def _make_wrapper(contents: list[str], statuses=None) -> tuple[ZaiAsyncWrapper, _FakeAsyncCompletionsAPI]:
+    api = _FakeAsyncCompletionsAPI(contents=contents, statuses=statuses)
+    fake_zai = _FakeZai(api)
+    # Skip sleeps in tests.
+    wrapper = ZaiAsyncWrapper(
+        client=fake_zai,  # type: ignore[arg-type]
+        poll_initial_s=0.0, poll_cap_s=0.0, poll_multiplier=1.0,
+    )
+    return wrapper, api
 
 
 @pytest.mark.asyncio
-async def test_chat_structured_returns_model_and_usage():
-    client = LLMClient(api_key="x", base_url="x")
-    client._instructor = _FakeInstructor()
-    result, usage = await chat_structured(
-        client,
-        response_model=_Demo,
+async def test_structured_complete_returns_model_and_usage(monkeypatch):
+    wrapper, _api = _make_wrapper(contents=['{"value": 42}'])
+    # Speed up: noop asyncio.sleep used inside the polling loop.
+    async def _noop(*a, **kw):
+        return None
+    monkeypatch.setattr("bse.llm.asyncio.sleep", _noop)
+
+    result, usage = await structured_complete(
+        wrapper, response_model=_Demo,
         messages=[{"role": "user", "content": "hi"}],
+        model="glm-4.6",
     )
     assert result.value == 42
     assert usage.input_tokens == 10
     assert usage.output_tokens == 5
+
+
+@pytest.mark.asyncio
+async def test_structured_complete_retries_on_validation_error(monkeypatch):
+    wrapper, _api = _make_wrapper(
+        contents=['{"value": "not-an-int"}', '{"value": 7}'],
+    )
+    async def _noop(*a, **kw):
+        return None
+    monkeypatch.setattr("bse.llm.asyncio.sleep", _noop)
+
+    result, usage = await structured_complete(
+        wrapper, response_model=_Demo,
+        messages=[{"role": "user", "content": "hi"}],
+        model="glm-4.6", max_retries=1,
+    )
+    assert result.value == 7
+    # Usage accumulates across both attempts.
+    assert usage.input_tokens == 20
+    assert usage.output_tokens == 10
+
+
+@pytest.mark.asyncio
+async def test_structured_complete_retries_on_rate_limit(monkeypatch):
+    import httpx
+    from zai.core._errors import APIReachLimitError
+
+    # First create() raises rate-limit, second create() succeeds.
+    raise_count = {"n": 0}
+    real_api = _FakeAsyncCompletionsAPI(contents=['{"value": 1}'])
+    original_create = real_api.create
+
+    def maybe_raise_create(**kw):
+        if raise_count["n"] == 0:
+            raise_count["n"] += 1
+            request = httpx.Request("POST", "https://example.com")
+            response = httpx.Response(429, request=request)
+            raise APIReachLimitError("rate limited", response=response)
+        return original_create(**kw)
+
+    real_api.create = maybe_raise_create  # type: ignore[method-assign]
+    fake_zai = _FakeZai(real_api)
+    wrapper = ZaiAsyncWrapper(
+        client=fake_zai,  # type: ignore[arg-type]
+        poll_initial_s=0.0, poll_cap_s=0.0, poll_multiplier=1.0,
+    )
+
+    async def _noop(*a, **kw):
+        return None
+    monkeypatch.setattr("bse.llm.asyncio.sleep", _noop)
+
+    result, _usage = await structured_complete(
+        wrapper, response_model=_Demo,
+        messages=[{"role": "user", "content": "hi"}],
+        model="glm-4.6",
+    )
+    assert result.value == 1
 
 
 def test_render_page_png_returns_png_bytes(text_pdf_path: Path):

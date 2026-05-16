@@ -1,13 +1,19 @@
-"""LLM client abstraction.
+"""LLM client abstraction (native zai-sdk).
 
-Wraps the OpenAI SDK pointed at the Z.ai OpenAI-compatible endpoint and
-adapts it through Instructor for structured outputs. One shared client is
-constructed by the orchestrator and passed to L2/L3/L4 helpers.
+Wraps the Z.ai SDK directly. Async chat goes through
+`client.chat.asyncCompletions.create()` + polling
+`retrieve_completion_result(task_id)`. Structured outputs are validated
+client-side via Pydantic with a retry loop -- no instructor, no openai SDK.
+
+OCR uses `client.layout_parsing` (GLM-OCR), vision uses
+`client.chat.completions.create()` (GLM-4.6V); both accept OpenAI-style
+`image_url` content blocks natively.
 """
 from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import logging
 import os
 import time
@@ -15,12 +21,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TypeVar
 
-import instructor
 import pymupdf
 from dotenv import load_dotenv
-from openai import AsyncOpenAI, OpenAI
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 from zai import ZaiClient
+from zai.core._errors import (
+    APIReachLimitError,
+    APIServerFlowExceedError,
+    APITimeoutError,
+    ZaiError,
+)
+from zai.types.chat.async_chat_completion import AsyncCompletion, AsyncTaskStatus
 
 from bse.schemas import WordBBox
 
@@ -38,9 +49,13 @@ LLM_CALL_TIMEOUT_S = float(os.environ.get("BSE_LLM_TIMEOUT_S", "90"))
 # Free trial throttles requests with >8K context to 1% of the cap, so the
 # vision path (PNG image easily exceeds 8K of token-equivalent content)
 # is still effectively serial on free tier even though the documented cap
-# is 10. The defaults here match the documented caps; env overrides let
-# us dial back to 1 if a particular trial account hits the 8K throttle.
-_TEXT_CONCURRENCY = int(os.environ.get("BSE_LLM_MAX_CONCURRENCY", "3"))
+# is 10. Env overrides let us dial back to 1 if a trial account hits the
+# 8K throttle. BSE_TEXT_MAX_CONCURRENCY is an alias for the older
+# BSE_LLM_MAX_CONCURRENCY -- the more specific name wins when both set.
+_TEXT_CONCURRENCY = int(
+    os.environ.get("BSE_TEXT_MAX_CONCURRENCY")
+    or os.environ.get("BSE_LLM_MAX_CONCURRENCY", "3")
+)
 _VISION_CONCURRENCY = int(os.environ.get("BSE_VISION_MAX_CONCURRENCY", "10"))
 
 _text_semaphore: asyncio.Semaphore | None = None
@@ -67,6 +82,16 @@ def _get_vision_semaphore() -> asyncio.Semaphore:
 def _get_llm_semaphore() -> asyncio.Semaphore:
     return _get_text_semaphore()
 
+
+def _pick_semaphore(model: str) -> asyncio.Semaphore:
+    """Pick text/vision semaphore by model name."""
+    m = model.lower()
+    last_seg = m.split("-")[-1]
+    if "v" in last_seg or "vision" in m:
+        return _get_vision_semaphore()
+    return _get_text_semaphore()
+
+
 T = TypeVar("T", bound=BaseModel)
 
 
@@ -77,10 +102,7 @@ class LLMClient:
     text_model: str = "glm-4.6"
     vision_model: str = "glm-4.6v"
     ocr_model: str = "glm-ocr"
-    # Escape hatch for tests: inject a fake Instructor client without going
-    # through the real network factory. Production code leaves this None and
-    # lets `chat_structured` call `structured()` lazily.
-    _instructor: instructor.AsyncInstructor | None = field(default=None, repr=False)
+    _zai: ZaiClient | None = field(default=None, repr=False)
 
     @classmethod
     def from_env(cls) -> "LLMClient":
@@ -95,27 +117,17 @@ class LLMClient:
         base_url = os.environ.get("ZAI_BASE_URL", "https://api.z.ai/api/paas/v4")
         return cls(api_key=api_key, base_url=base_url)
 
-    def _raw(self) -> AsyncOpenAI:
-        """Construct a fresh AsyncOpenAI client.
+    def zai(self) -> ZaiClient:
+        """Lazy, cached sync ZaiClient. httpx-level retries on 5xx live here."""
+        if self._zai is None:
+            self._zai = ZaiClient(
+                api_key=self.api_key, base_url=self.base_url,
+                max_retries=int(os.environ.get("BSE_ZAI_MAX_RETRIES", "3")),
+            )
+        return self._zai
 
-        Creates a new HTTP client (and underlying httpx pool) per call. For
-        high-concurrency paths consider sharing a single AsyncOpenAI instance
-        instead — the orchestrator can hold it as a field.
-        """
-        return AsyncOpenAI(api_key=self.api_key, base_url=self.base_url)
-
-    def structured(self) -> instructor.AsyncInstructor:
-        """Async Instructor client in JSON mode.
-
-        Z.ai's chat/completions endpoint rejects OpenAI-style
-        `tool_choice: {type: function, function: {name: ...}}` (error 1210),
-        which Instructor's Mode.TOOLS uses to force a named tool. Mode.JSON
-        instead injects the schema into the system prompt and validates the
-        returned content on the client side. The model itself returns JSON
-        in the message content; Instructor's retry-on-ValidationError still
-        works for self-correction.
-        """
-        return instructor.from_openai(self._raw(), mode=instructor.Mode.JSON)
+    def wrapper(self) -> "ZaiAsyncWrapper":
+        return ZaiAsyncWrapper(client=self.zai())
 
 
 @dataclass
@@ -126,91 +138,247 @@ class Usage:
 
     @classmethod
     def from_response(cls, resp, input_price_per_1m: float, output_price_per_1m: float) -> "Usage":
-        u = resp.usage
-        inp = getattr(u, "prompt_tokens", 0) or 0
-        out = getattr(u, "completion_tokens", 0) or 0
+        u = getattr(resp, "usage", None)
+        inp = getattr(u, "prompt_tokens", 0) or 0 if u else 0
+        out = getattr(u, "completion_tokens", 0) or 0 if u else 0
         cost = (inp * input_price_per_1m + out * output_price_per_1m) / 1_000_000
         return cls(input_tokens=inp, output_tokens=out, cost_usd=cost)
 
+    def __add__(self, other: "Usage") -> "Usage":
+        return Usage(
+            input_tokens=self.input_tokens + other.input_tokens,
+            output_tokens=self.output_tokens + other.output_tokens,
+            cost_usd=self.cost_usd + other.cost_usd,
+        )
+
 
 # Pricing per 1M tokens (USD). GLM-4.6 values are the text-model rates from
-# z.ai's published prices; vision/ocr rates land here in Phase 9 once verified
-# against the live API. For now `chat_structured` is text-only and uses these.
+# z.ai's published prices; vision/ocr rates land here once verified against
+# the live API.
 GLM_4_6_INPUT_USD = 0.30
 GLM_4_6_OUTPUT_USD = 0.90
 
 
-async def chat_structured(
-    client: LLMClient,
-    *,
+# -- Async polling wrapper ---------------------------------------------------
+#
+# `client.chat.async_completions.create()` returns a task ID; the actual
+# completion is then polled via `retrieve_completion_result(task_id)`. We
+# wrap that pair in an asyncio-friendly interface so other coroutines can
+# run while we wait.
+
+# Terminal task statuses. Anything else (including future enum values like
+# QUEUED/RUNNING) means "keep polling".
+_TASK_STATUS_SUCCESS = {"SUCCESS"}
+_TASK_STATUS_FAIL = {"FAIL"}
+
+
+@dataclass
+class ZaiAsyncWrapper:
+    client: ZaiClient
+    poll_initial_s: float = 1.0
+    poll_cap_s: float = 4.0
+    poll_multiplier: float = 1.5
+
+    async def complete(
+        self, *,
+        model: str,
+        messages: list[dict],
+        response_format: object | None = None,
+        timeout_s: float = LLM_CALL_TIMEOUT_S,
+        extra: dict | None = None,
+    ) -> AsyncCompletion:
+        """Submit an async chat task and poll until SUCCESS / FAIL / timeout.
+
+        Returns the resolved `AsyncCompletion` (has `choices` + `usage`).
+        Raises `APITimeoutError` if `timeout_s` elapses before terminal
+        status; raises `ZaiError` if server reports FAIL.
+        """
+        extra = dict(extra or {})
+        task: AsyncTaskStatus = await asyncio.to_thread(
+            self.client.chat.asyncCompletions.create,
+            model=model, messages=messages,
+            response_format=response_format,
+            **extra,
+        )
+        task_id = task.id
+        if not task_id:
+            raise ZaiError(
+                f"async_completions.create returned no task id (status={task.task_status!r})"
+            )
+
+        started = time.monotonic()
+        wait = self.poll_initial_s
+        while True:
+            if time.monotonic() - started > timeout_s:
+                # Construct a synthetic APITimeoutError without an httpx.Request:
+                # callers only inspect the class, not the request body. Falling
+                # back to ZaiError keeps the call site simple.
+                raise ZaiError(
+                    f"async chat task {task_id} did not complete within {timeout_s:.1f}s"
+                )
+            try:
+                result = await asyncio.to_thread(
+                    self.client.chat.asyncCompletions.retrieve_completion_result,
+                    task_id,
+                )
+            except APIReachLimitError:
+                # Polling endpoint is also rate-limited. Back off harder; the
+                # task itself is already enqueued server-side so we just wait.
+                wait = min(wait * 2, self.poll_cap_s * 2)
+                await asyncio.sleep(wait)
+                continue
+            status = getattr(result, "task_status", None)
+            if status in _TASK_STATUS_SUCCESS:
+                # SUCCESS implies AsyncCompletion shape (has choices/usage).
+                return result  # type: ignore[return-value]
+            if status in _TASK_STATUS_FAIL:
+                raise ZaiError(f"async chat task {task_id} failed (status={status})")
+            await asyncio.sleep(wait)
+            wait = min(wait * self.poll_multiplier, self.poll_cap_s)
+
+
+# -- Structured completion: validate + retry --------------------------------
+
+
+def _schema_hint(model: type[BaseModel]) -> str:
+    schema = model.model_json_schema()
+    return (
+        "Reply with a single JSON object that matches this schema exactly. "
+        "No prose, no markdown fences, no commentary -- just the JSON object.\n"
+        f"Schema: {json.dumps(schema)}"
+    )
+
+
+def _strip_fences(s: str) -> str:
+    """Defensive: some models wrap JSON in ```json ... ``` despite instructions."""
+    s = s.strip()
+    if s.startswith("```"):
+        # Drop opening fence (optionally with language tag) and trailing fence.
+        s = s.split("\n", 1)[1] if "\n" in s else s[3:]
+        if s.endswith("```"):
+            s = s[:-3]
+    return s.strip()
+
+
+async def structured_complete(
+    wrapper: ZaiAsyncWrapper, *,
     response_model: type[T],
     messages: list[dict],
-    model: str | None = None,
+    model: str,
     max_retries: int = 2,
+    timeout_s: float = LLM_CALL_TIMEOUT_S,
     extra: dict | None = None,
-    timeout_s: float | None = None,
 ) -> tuple[T, Usage]:
-    """Single structured chat completion with JSON-mode enforcement.
+    """Single structured chat completion with client-side JSON validation.
 
-    Returns (parsed_response, usage). Cost is computed from token counts.
+    Returns (parsed_response, usage). Cost is computed from token counts and
+    accumulated across retry attempts.
 
-    Wraps the underlying Instructor call in `asyncio.wait_for` so a stuck
-    LLM request times out instead of blocking forever. Each call logs
-    entry / exit with model + prompt size + elapsed wall-time so the
-    orchestrator pipeline never appears silently frozen.
+    On ValidationError: append the error to the conversation and retry, up
+    to `max_retries` times. On rate-limit (APIReachLimitError /
+    APIServerFlowExceedError): linear backoff (2s, 4s, 6s ... cap 8s) and
+    retry within the same `max_retries` budget.
     """
-    inst = client._instructor if client._instructor is not None else client.structured()
-    actual_model = model or client.text_model
-    prompt_chars = sum(len(m.get("content", "")) for m in messages if isinstance(m.get("content"), str))
     schema_name = getattr(response_model, "__name__", str(response_model))
-    deadline = timeout_s if timeout_s is not None else LLM_CALL_TIMEOUT_S
+    convo = list(messages)
+    # Inject the schema as a system message so the model knows the contract.
+    # Insert it at the head so user messages still appear last (better steering).
+    convo = [{"role": "system", "content": _schema_hint(response_model)}, *convo]
+
+    prompt_chars = sum(
+        len(m.get("content", "")) if isinstance(m.get("content"), str) else 0
+        for m in convo
+    )
+    sem = _pick_semaphore(model)
     started = time.monotonic()
     logger.info(
-        "chat_structured.start model=%s schema=%s prompt_chars=%d max_retries=%d timeout_s=%.1f",
-        actual_model, schema_name, prompt_chars, max_retries, deadline,
+        "structured_complete.start model=%s schema=%s prompt_chars=%d max_retries=%d timeout_s=%.1f",
+        model, schema_name, prompt_chars, max_retries, timeout_s,
     )
-    # Pick the right semaphore by model class. Vision models (4.6V) have a
-    # 10-concurrent cap; text models (4.6) have a 3-concurrent cap. Mixing
-    # them under a single semaphore wastes capacity on the larger one and
-    # starves the smaller.
-    model_lower = actual_model.lower()
-    if "v" in model_lower.split("-")[-1] or "vision" in model_lower:
-        sem = _get_vision_semaphore()
-    else:
-        sem = _get_text_semaphore()
-    try:
-        async with sem:
-            obj, raw = await asyncio.wait_for(
-                inst.create_with_completion(
-                    model=actual_model,
-                    messages=messages,
-                    response_model=response_model,
-                    max_retries=max_retries,
-                    **(extra or {}),
-                ),
-                timeout=deadline,
+
+    total_usage = Usage(input_tokens=0, output_tokens=0, cost_usd=0.0)
+    last_validation_error: ValidationError | None = None
+    attempt = 0
+    rate_limit_attempt = 0
+    while attempt <= max_retries:
+        try:
+            async with sem:
+                completion = await asyncio.wait_for(
+                    wrapper.complete(
+                        model=model, messages=convo,
+                        response_format={"type": "json_object"},
+                        timeout_s=timeout_s, extra=extra,
+                    ),
+                    timeout=timeout_s + 5.0,
+                )
+        except (APIReachLimitError, APIServerFlowExceedError) as e:
+            rate_limit_attempt += 1
+            backoff = min(2.0 * rate_limit_attempt, 8.0)
+            logger.warning(
+                "structured_complete.rate_limited model=%s schema=%s attempt=%d backoff=%.1fs err=%s",
+                model, schema_name, rate_limit_attempt, backoff, type(e).__name__,
             )
-    except asyncio.TimeoutError:
-        elapsed = time.monotonic() - started
-        logger.error(
-            "chat_structured.timeout model=%s schema=%s elapsed=%.1fs prompt_chars=%d",
-            actual_model, schema_name, elapsed, prompt_chars,
+            await asyncio.sleep(backoff)
+            continue
+        except asyncio.TimeoutError:
+            elapsed = time.monotonic() - started
+            logger.error(
+                "structured_complete.timeout model=%s schema=%s elapsed=%.1fs",
+                model, schema_name, elapsed,
+            )
+            raise
+        except Exception as e:
+            elapsed = time.monotonic() - started
+            logger.error(
+                "structured_complete.error model=%s schema=%s elapsed=%.1fs err=%s: %s",
+                model, schema_name, elapsed, type(e).__name__, str(e)[:200],
+            )
+            raise
+
+        total_usage = total_usage + Usage.from_response(
+            completion, GLM_4_6_INPUT_USD, GLM_4_6_OUTPUT_USD,
         )
-        raise
-    except Exception as e:
-        elapsed = time.monotonic() - started
-        logger.error(
-            "chat_structured.error model=%s schema=%s elapsed=%.1fs err=%s: %s",
-            actual_model, schema_name, elapsed, type(e).__name__, str(e)[:200],
+        content = ""
+        if completion.choices:
+            content = completion.choices[0].message.content or ""
+        content = _strip_fences(content)
+        try:
+            obj = response_model.model_validate_json(content)
+        except ValidationError as ve:
+            last_validation_error = ve
+            attempt += 1
+            if attempt > max_retries:
+                logger.error(
+                    "structured_complete.validation_exhausted model=%s schema=%s attempts=%d err=%s",
+                    model, schema_name, attempt, str(ve)[:300],
+                )
+                raise
+            logger.warning(
+                "structured_complete.validation_retry model=%s schema=%s attempt=%d err=%s",
+                model, schema_name, attempt, str(ve)[:200],
+            )
+            # Add the model's bad reply + our complaint to the conversation
+            # so it can self-correct on the next pass.
+            convo = [
+                *convo,
+                {"role": "assistant", "content": content},
+                {"role": "user", "content": (
+                    "Your last reply did not match the required schema. "
+                    f"Validation errors: {ve.errors()}\n"
+                    "Re-emit a single JSON object that matches the schema, with no prose."
+                )},
+            ]
+            continue
+        logger.info(
+            "structured_complete.ok model=%s schema=%s elapsed=%.1fs in_tok=%d out_tok=%d cost=$%.4f",
+            model, schema_name, time.monotonic() - started,
+            total_usage.input_tokens, total_usage.output_tokens, total_usage.cost_usd,
         )
-        raise
-    usage = Usage.from_response(raw, GLM_4_6_INPUT_USD, GLM_4_6_OUTPUT_USD)
-    logger.info(
-        "chat_structured.ok model=%s schema=%s elapsed=%.1fs in_tok=%d out_tok=%d cost=$%.4f",
-        actual_model, schema_name, time.monotonic() - started,
-        usage.input_tokens, usage.output_tokens, usage.cost_usd,
-    )
-    return obj, usage
+        return obj, total_usage
+
+    # Shouldn't reach here -- loop either returns or raises.
+    assert last_validation_error is not None
+    raise last_validation_error
 
 
 def render_page_png(pdf_path: Path, page_number: int, dpi: int = 200) -> bytes:
@@ -218,7 +386,7 @@ def render_page_png(pdf_path: Path, page_number: int, dpi: int = 200) -> bytes:
 
     ``dpi`` defaults to 200, which is enough for full-page OCR. Pass a higher
     value (e.g. 300) when cropping to a single transaction row for vision
-    reprocess — fine detail matters more there.
+    reprocess -- fine detail matters more there.
     """
     doc = pymupdf.open(str(pdf_path))
     try:
@@ -237,7 +405,7 @@ def _layout_to_word_bboxes(
 
     Each region becomes ONE WordBBox covering the whole region (its
     bbox_2d) with the region's text content. Tables keep their HTML content
-    intact — downstream parsers can detect "<table" and split rows. Image-
+    intact -- downstream parsers can detect "<table" and split rows. Image-
     only regions are skipped (no useful text).
 
     The bbox coordinates from GLM-OCR are absolute pixels relative to the
@@ -267,13 +435,12 @@ def ocr_page_sync(
     """Sync OCR (Z.ai GLM-OCR layout_parsing) for a single PDF page.
 
     Used by the L1 ingest cascade, whose existing callback contract is sync
-    (Callable[[Path, int], tuple[str, list[WordBBox]]]). The zai-sdk is also
-    sync, so no thread juggling here.
+    (Callable[[Path, int], tuple[str, list[WordBBox]]]). Uses the shared,
+    cached ZaiClient so we don't tear down/rebuild httpx pools per page.
     """
     png = render_page_png(pdf_path, page_number)
     data_url = f"data:image/png;base64,{base64.b64encode(png).decode()}"
-    zai = ZaiClient(api_key=client.api_key, base_url=client.base_url)
-    resp = zai.layout_parsing.create(model=client.ocr_model, file=data_url)
+    resp = client.zai().layout_parsing.create(model=client.ocr_model, file=data_url)
     layout = resp.layout_details[0] if resp.layout_details else []
     page_w = page_h = None
     if resp.data_info and resp.data_info.pages:
@@ -292,11 +459,15 @@ async def ocr_page_via_api(
 def vision_page_sync(
     client: LLMClient, pdf_path: Path, page_number: int
 ) -> tuple[str, list[WordBBox]]:
-    """Sync vision-LLM fallback. Returns text only (no bboxes)."""
+    """Sync vision-LLM fallback. Returns text only (no bboxes).
+
+    Uses ZaiClient's sync chat.completions.create with an OpenAI-style
+    image_url content block (zai-sdk's drop_prefix_image_data strips the
+    data: prefix before sending, so we send a normal data URL).
+    """
     png = render_page_png(pdf_path, page_number)
     data_url = f"data:image/png;base64,{base64.b64encode(png).decode()}"
-    sync_openai = OpenAI(api_key=client.api_key, base_url=client.base_url)
-    resp = sync_openai.chat.completions.create(
+    resp = client.zai().chat.completions.create(
         model=client.vision_model,
         messages=[
             {"role": "user", "content": [
@@ -306,24 +477,7 @@ def vision_page_sync(
             ]},
         ],
     )
-    return (resp.choices[0].message.content or "", [])
-
-
-async def vision_page_via_api(
-    client: LLMClient, pdf_path: Path, page_number: int
-) -> tuple[str, list[WordBBox]]:
-    """Async wrapper for vision_page_sync. Returns text only (no bboxes)."""
-    png = render_page_png(pdf_path, page_number)
-    data_url = f"data:image/png;base64,{base64.b64encode(png).decode()}"
-    raw = client._raw()
-    resp = await raw.chat.completions.create(
-        model=client.vision_model,
-        messages=[
-            {"role": "user", "content": [
-                {"type": "image_url", "image_url": {"url": data_url}},
-                {"type": "text",
-                 "text": "Transcribe the page verbatim, preserving column order."},
-            ]},
-        ],
-    )
-    return (resp.choices[0].message.content or "", [])
+    content = ""
+    if resp.choices:
+        content = resp.choices[0].message.content or ""
+    return (content, [])

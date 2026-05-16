@@ -22,7 +22,7 @@ from bse.bank_config import autodiscover_bank, detect_bank, load_bank_configs
 from bse.extract_engine import extract_statement
 from bse.ingest import ingest_document
 from bse.ingest import OCRFn, VisionFn
-from bse.llm import LLMClient, chat_structured, ocr_page_sync, vision_page_sync
+from bse.llm import LLMClient, ocr_page_sync, structured_complete, vision_page_sync
 from bse.schemas import (
     Account, BankConfig, BankConfigCandidate, Document, ExtractionResult,
     Page, Period, Reconciliation, SegmentationResult, Statement, StatementSpan,
@@ -124,7 +124,7 @@ class StatementExtractionAgent:
         # at least a header_llm call; 10 parallel headers blow past Z.ai
         # free-tier rate limits and trigger long 429-backoff cascades.
         # The semaphore here is process-scoped and small enough that the
-        # underlying chat_structured semaphore (BSE_LLM_MAX_CONCURRENCY)
+        # underlying structured_complete semaphore (BSE_LLM_MAX_CONCURRENCY)
         # stays the binding limit on requests-in-flight.
         import os
         max_par = int(os.environ.get("BSE_STATEMENT_CONCURRENCY", "2"))
@@ -151,18 +151,21 @@ def make_live_agent(cache_dir: Path | None = None) -> StatementExtractionAgent:
 
     from bse.vision_repair import _VisionPageResult, vision_repair_span
     client = LLMClient.from_env()
+    wrapper = client.wrapper()
 
     async def header_llm(prompt: str) -> tuple[Account, Summary]:
-        h, _ = await chat_structured(
-            client, response_model=_HeaderResponse,
+        h, _ = await structured_complete(
+            wrapper, response_model=_HeaderResponse,
             messages=[{"role": "user", "content": prompt}],
+            model=client.text_model,
         )
         return h.account, h.summary
 
     async def window_llm(prompt: str) -> list[Transaction]:
-        w, _ = await chat_structured(
-            client, response_model=_WindowResponse,
+        w, _ = await structured_complete(
+            wrapper, response_model=_WindowResponse,
             messages=[{"role": "user", "content": prompt}],
+            model=client.text_model,
         )
         return w.transactions
 
@@ -174,8 +177,8 @@ def make_live_agent(cache_dir: Path | None = None) -> StatementExtractionAgent:
                 {"type": "text", "text": prompt},
             ]},
         ]
-        result, _ = await chat_structured(
-            client, response_model=_VisionPageResult,
+        result, _ = await structured_complete(
+            wrapper, response_model=_VisionPageResult,
             messages=messages, model=client.vision_model,
         )
         return result
@@ -188,9 +191,10 @@ def make_live_agent(cache_dir: Path | None = None) -> StatementExtractionAgent:
             "account_last4, and period start/end. Return strict JSON.\n\n"
             + joined
         )
-        result, _ = await chat_structured(
-            client, response_model=SegmentationResult,
+        result, _ = await structured_complete(
+            wrapper, response_model=SegmentationResult,
             messages=[{"role": "user", "content": prompt}],
+            model=client.text_model,
         )
         return result
 
@@ -204,9 +208,10 @@ def make_live_agent(cache_dir: Path | None = None) -> StatementExtractionAgent:
             "currency symbol. Provide a per-field confidence score (0-1).\n\n"
             + joined
         )
-        result, _ = await chat_structured(
-            client, response_model=BankConfigCandidate,
+        result, _ = await structured_complete(
+            wrapper, response_model=BankConfigCandidate,
             messages=[{"role": "user", "content": prompt}],
+            model=client.text_model,
         )
         return result
 

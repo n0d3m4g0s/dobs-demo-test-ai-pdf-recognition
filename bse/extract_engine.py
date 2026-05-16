@@ -13,6 +13,13 @@ from decimal import Decimal, InvalidOperation
 from typing import Protocol
 
 from bs4 import BeautifulSoup
+from pydantic import ValidationError
+from zai.core._errors import (
+    APIReachLimitError,
+    APIServerFlowExceedError,
+    APITimeoutError,
+    ZaiError,
+)
 
 from bse.schemas import (
     Account,
@@ -754,7 +761,8 @@ async def extract_statement(
             header = await extract_header(
                 span, bank_config=bank_config, llm_call=header_llm,
             )
-        except Exception as e:
+        except (APIReachLimitError, APIServerFlowExceedError, APITimeoutError,
+                ValidationError, ZaiError) as e:
             logger.error(
                 "extract_statement.header_failed (%s); falling back to span anchors + zero summary",
                 type(e).__name__,
@@ -843,7 +851,8 @@ async def extract_statement(
                 # vision should add the missing row, not replace the set.
                 if repaired and len(repaired) > len(txs):
                     txs = attach_bboxes(repaired, span)
-            except Exception as e:
+            except (APIReachLimitError, APIServerFlowExceedError, APITimeoutError,
+                    ValidationError, ZaiError) as e:
                 logger.error("vision_repair_fn failed: %s — falling through to SLIDE", e)
         else:
             # Second retry: SLIDE map-reduce with a reconciliation hint.
@@ -854,7 +863,8 @@ async def extract_statement(
                     window_llm=_make_hinted_llm(window_llm, recon.delta),
                     window=window, overlap=overlap,
                 )
-            except Exception as e:
+            except (APIReachLimitError, APIServerFlowExceedError, APITimeoutError,
+                    ValidationError, ZaiError) as e:
                 logger.error("SLIDE retry failed: %s — keeping HTML rows", e)
                 slide_txs = []
             # Only accept SLIDE output if it has at least as many rows as
