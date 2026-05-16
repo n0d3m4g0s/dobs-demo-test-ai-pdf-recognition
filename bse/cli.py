@@ -17,6 +17,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
     ev = sub.add_parser("eval", help="Run evaluation against an etalon YAML.")
     ev.add_argument("etalon", help="Path to etalon YAML.")
+    ev.add_argument(
+        "--batch", action="store_true",
+        help="Route header LLM calls through the Z.ai batch endpoint. "
+             "Slower wall-clock (24h SLA) but cheaper for large bundles.",
+    )
 
     return parser.parse_args(argv)
 
@@ -29,8 +34,13 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(out, indent=2, default=str))
         return 0
     if ns.cmd == "eval":
-        from bse.eval import run_eval
-        report = run_eval(Path(ns.etalon))
+        if ns.batch:
+            import asyncio
+            from bse.eval import run_eval_via_batch
+            report = asyncio.run(run_eval_via_batch(Path(ns.etalon)))
+        else:
+            from bse.eval import run_eval
+            report = run_eval(Path(ns.etalon))
         print(json.dumps(report, indent=2, default=str))
         return 0
     return 1
