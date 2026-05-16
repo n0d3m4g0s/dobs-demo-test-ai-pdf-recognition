@@ -1,0 +1,274 @@
+# Three tails after zai-sdk migration
+
+Status: design approved, ready for implementation plan.
+Date: 2026-05-16.
+Scope: три независимых хвоста, оставшихся после миграции `bse/llm.py` на нативный zai-sdk (коммиты 290da03, 1c6467f, ef9e5f3).
+
+## Goals
+
+1. Создать `README.md` в корне репозитория с описанием CLI (extract, eval, eval --batch).
+2. Расследовать и точечно починить 90s timeout на `BankConfigCandidate` (autodiscover).
+3. Реально дотронуться до Z.ai batch endpoint (submit/poll/fetch), пробросив `--no-html-fastpath` флаг в `bse eval --batch`.
+
+Sequencing коммитов:
+1. **Коммит 1:** Phase 2 (BankConfig autodiscover) -- расследование + фикс.
+2. **Коммит 2:** Phase 3 (`--no-html-fastpath` флаг).
+3. **Коммит 3:** README.md (пишется последним, потому что включает упоминания флагов и env vars, добавленных в коммитах 1 и 2; иначе придётся переписывать).
+
+## Non-goals
+
+- Полный onboarding/architecture doc (только короткий README).
+- Изменение дефолтного поведения HTML fast-path для `bse extract`.
+- Изменение метрик `bse eval` без `--no-html-fastpath`. Baseline `balance_pass_rate=0.9, summary_match_score=1.0, tx_count_match_rate=0.9` сохраняется.
+- Поиск/добавление второго банка в репозиторий.
+
+---
+
+## Commit 3: README.md
+
+### File
+`/Users/n0d3/dev/dobs-test/README.md` (новый).
+
+### Content outline
+
+```
+# bse (Bank Statement Extractor)
+<2-3 строки описание: GLM-4.6 / GLM-OCR / GLM-4.6V через zai-sdk>
+
+## Install
+- Python 3.12+
+- pip install -e .
+- .env: ZAI_API_KEY=... (опционально ZAI_BASE_URL)
+
+## CLI
+### Extract одной выписки
+python -m bse extract <pdf> [--txt <ocr.txt>]
+
+### Eval против etalon
+python -m bse eval <etalon.yaml>
+
+### Eval через batch endpoint
+python -m bse eval <etalon.yaml> --batch
+python -m bse eval <etalon.yaml> --batch --no-html-fastpath
+
+## Тесты
+pytest -q
+
+## Env vars
+- ZAI_API_KEY (required)
+- ZAI_BASE_URL (default https://api.z.ai/api/paas/v4)
+- BSE_LLM_TIMEOUT_S (default 90)
+- BSE_AUTODISCOVER_TIMEOUT_S (default 180)  # только если коммит 2 добавил
+- BSE_TEXT_MAX_CONCURRENCY (default 3, alias BSE_LLM_MAX_CONCURRENCY)
+- BSE_VISION_MAX_CONCURRENCY (default 10)
+- BSE_ZAI_MAX_RETRIES (default 3)
+```
+
+### Constraints
+
+- Источник правды CLI: `bse/cli.py`. Сверить флаги перед записью.
+- Источник правды env vars: `bse/llm.py`, `bse/batch.py`. Не выдумывать.
+- Раздел про `--no-html-fastpath` и `BSE_AUTODISCOVER_TIMEOUT_S` пишем условно: только если коммиты 2 и 3 реально их добавят. Если по результатам расследования (коммит 2) фикс окажется не Hypothesis A, строку про env var пропускаем.
+
+### Verification
+
+- `python -m bse --help`, `python -m bse extract --help`, `python -m bse eval --help` не падают, флаги из README присутствуют.
+- Markdown-линт не обязателен.
+
+---
+
+## Commit 1: BankConfig autodiscover timeout
+
+### Phase 2.1: Telemetry (не коммитится)
+
+Воспроизведение:
+1. `mv configs/banks/ixonia.yaml configs/banks/_disabled_ixonia.yaml` (временно).
+2. Запустить `bse extract` на одной странице Ixonia PDF: либо подготовить минимальный PDF через `pymupdf` (вырезать первую страницу), либо передать в `extract` уже существующий малый PDF. Цель: дойти до `auto_llm` без расхода токенов на полный bundle.
+3. Снять из логов `structured_complete`:
+   - `prompt_chars=N` (на `schema=BankConfigCandidate`)
+   - elapsed между `structured_complete.start` и terminal событием (SUCCESS, FAIL, timeout).
+4. Зафиксировать в этом документе (секция Observations ниже) фактические числа: `prompt_chars`, `elapsed_total_s`, `terminal_status`, `usage`.
+5. Восстановить `mv configs/banks/_disabled_ixonia.yaml configs/banks/ixonia.yaml`.
+6. Проверить и при необходимости очистить `configs/banks/_autodiscovered/`.
+
+### Phase 2.2: Fix selection
+
+Решение принимается по таблице:
+
+| prompt_chars | elapsed_total_s | Гипотеза | Fix |
+|---|---|---|---|
+| > 8000 | любой | B (prompt раздут JSON Schema) | compact schema mode для autodiscover |
+| <= 8000 | >= 90 (уперлись в `LLM_CALL_TIMEOUT_S`), < 300 | A (timeout короткий) | `BSE_AUTODISCOVER_TIMEOUT_S` default 180 |
+| <= 8000 | >= 300 | C (server-side throttle/issue) | known issue, без кода |
+| <= 8000 | < 90 (не повторилось) | не повторилось | known issue, без кода |
+
+### Phase 2.3a: Fix Hypothesis A
+
+**bse/llm.py:**
+```python
+AUTODISCOVER_TIMEOUT_S = float(os.environ.get("BSE_AUTODISCOVER_TIMEOUT_S", "180"))
+```
+
+**bse/orchestrator.py auto_llm:**
+```python
+result, _ = await structured_complete(
+    wrapper, response_model=BankConfigCandidate,
+    messages=[{"role": "user", "content": prompt}],
+    model=client.text_model,
+    timeout_s=AUTODISCOVER_TIMEOUT_S,  # NEW
+)
+```
+
+`timeout_s` уже поддерживается сигнатурой `structured_complete` (bse/llm.py:269).
+
+### Phase 2.3b: Fix Hypothesis B
+
+**bse/llm.py:**
+
+Добавить параметр `schema_mode: Literal["full", "compact"] = "full"` в `structured_complete`. В режиме `compact` система-сообщение заменяется на:
+
+```
+Reply with a single JSON object. The required fields are:
+- name (str), aliases (list[str])
+- period_anchors (dict[str, str]), date_format (str)
+- section_anchors (dict[str, list[str]]), columns (dict[str, list[str]])
+- currency_symbol (str), confidence (dict[str, float])
+No prose, no markdown fences, just the JSON.
+```
+
+Только для autodiscover; остальные call sites продолжают использовать `"full"`.
+
+### Phase 2.3c: Fix Hypothesis C
+
+Никаких изменений кода. В этом документе фиксируется observation.
+
+### Error handling
+
+- Парсинг env var невалидный -> ValueError на импорте (fail fast).
+- `auto_llm` уже обёрнут в try/except в `autodiscover_bank` (bank_config.py:76-84), возвращает None при любом raise. Поведение "auto-discovered молча вернул None" сохраняется.
+- Schema_mode invalid value -> ValueError ("schema_mode must be 'full' or 'compact'").
+
+### Tests
+
+Hypothesis A:
+- `test_autodiscover_timeout_env_var_parsed`: importlib.reload bse.llm с monkeypatch env, assert AUTODISCOVER_TIMEOUT_S=180 (default), =30 (override).
+- `test_auto_llm_uses_autodiscover_timeout`: monkeypatch `bse.orchestrator.structured_complete`, assert вызывается с `timeout_s=AUTODISCOVER_TIMEOUT_S`.
+
+Hypothesis B:
+- `test_structured_complete_compact_schema_shape`: compact-system-message короче full; содержит имена всех полей BankConfigCandidate.
+- `test_structured_complete_invalid_schema_mode_raises`: ValueError.
+
+Hypothesis C: нет тестов.
+
+### Verification
+
+- `pytest -q` зелёный (89 baseline + новые).
+- Повторный repro после фикса: elapsed < timeout; autodiscover возвращает не-None config либо явно None по confidence.
+
+### Observations (заполняется на Phase 2.1)
+
+```
+prompt_chars=...
+elapsed_total_s=...
+terminal_status=...
+input_tokens=...
+output_tokens=...
+chosen_hypothesis=...
+```
+
+---
+
+## Commit 2: `--no-html-fastpath` flag
+
+### CLI (bse/cli.py)
+
+```python
+ev.add_argument(
+    "--no-html-fastpath", action="store_true",
+    help="Disable HTML Balance Summary fast-path so header_llm runs through "
+         "the LLM (and batch endpoint, if --batch is set). Lowers metrics "
+         "but exercises the full LLM path for verification.",
+)
+```
+
+В `main`:
+```python
+if ns.cmd == "eval":
+    kw = dict(disable_html_fastpath=ns.no_html_fastpath)
+    if ns.batch:
+        report = asyncio.run(run_eval_via_batch(Path(ns.etalon), **kw))
+    else:
+        report = run_eval(Path(ns.etalon), **kw)
+```
+
+### Eval (bse/eval.py)
+
+- `run_eval(path, *, disable_html_fastpath: bool = False)`
+- `run_eval_via_batch(path, *, disable_html_fastpath: bool = False)`
+- `_build_header_jobs(spans, ..., disable_html_fastpath: bool = False)`: где сейчас skip span'а при наличии html_summary, обернуть `if html_summary and not disable_html_fastpath: continue`.
+
+### Orchestrator (bse/orchestrator.py)
+
+`make_live_agent(*, disable_html_fastpath: bool = False)`. Передаётся в `per_statement` / `extract_statement`.
+
+### Extract engine (bse/extract_engine.py)
+
+Каждая точка `if html_summary: return html_summary` оборачивается:
+```python
+if html_summary and not disable_html_fastpath:
+    return html_summary
+```
+
+Конкретный набор точек определяется на этапе имплементации (grep по `extract_summary_from_html`, `extract_transactions_from_html`).
+
+### Data flow
+
+```
+CLI --batch --no-html-fastpath
+  -> run_eval_via_batch(disable_html_fastpath=True)
+  -> ingest + segment all PDFs
+  -> _build_header_jobs(spans, disable_html_fastpath=True)  # включает все span'ы, даже с HTML
+  -> submit_and_wait(client, jobs)
+  -> cache by header_span_signature
+  -> run_eval_loop(make_live_agent(disable_html_fastpath=True, cached_extract_fn))
+  -> report
+```
+
+### Error handling
+
+- `--no-html-fastpath` совместим с любой комбинацией `--batch` / без `--batch`. Нет mutual exclusion.
+- `submit_and_wait` raises (RuntimeError, TimeoutError) не ловится на уровне eval -- CLI получает non-zero exit. OK для внутреннего инструмента.
+- Если `cached_extract_fn` не нашёл cache hit -- fallback на live header_llm (поведение из коммита ef9e5f3).
+- `LLM-путь` для header_llm может падать (timeout, ValidationError exhausted) -- reconcile получит `balance_pass=False`. Ожидаемая регрессия метрик при `--no-html-fastpath`, не баг.
+
+### Tests
+
+Unit:
+- `test_eval_cli_accepts_no_html_fastpath`: `parse_args(["eval", "x.yaml", "--no-html-fastpath"])` -> `ns.no_html_fastpath is True`.
+- `test_build_header_jobs_includes_html_span_when_disabled`: fake span с html_summary, `disable_html_fastpath=True` -> job в списке; `=False` -> не в списке.
+- `test_make_live_agent_propagates_disable_html_fastpath`: monkeypatch `extract_statement`, assert флаг доходит.
+- (Опционально) `test_extract_statement_skips_html_fastpath_when_disabled`: mock extract_summary_from_html, assert `header_llm` вызывается, а не early return.
+
+Integration: не нужен (batch path покрыт `test_batch.py`).
+
+Live verification (manual, не CI):
+- `python -m bse eval data/ixonia_etalon.yaml --batch --no-html-fastpath` с реальным ZAI_API_KEY.
+- Чек-лист:
+  - `header_jobs > 0`
+  - `batch.submit` лог с `batch_id`
+  - `batch.poll` минимум один in_progress -> completed
+  - `batch.fetch results=N` с N == header_jobs
+  - финальный report с метриками (ожидаемо ниже 0.9/1.0/0.9, зафиксировать)
+- Если real batch run проваливается на стороне Z.ai (failed/expired/timeout): фиксирую в этом документе как known issue, код не откатываю.
+
+---
+
+## Open questions
+
+Никаких. Все clarifying вопросы закрыты в брейншторме.
+
+## Out of scope
+
+- Декомпозиция HTML fast-path в отдельный модуль (текущие точки разбросаны по `extract_engine.py` и `eval.py`; рефакторинг не часть хвостов).
+- Замена `_schema_hint` для всех call sites (только autodiscover, и только если Hypothesis B).
+- Документирование внутренней архитектуры (L1-L6 cascade) в README.
