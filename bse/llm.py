@@ -287,10 +287,16 @@ async def structured_complete(
     Returns (parsed_response, usage). Cost is computed from token counts and
     accumulated across retry attempts.
 
-    On ValidationError: append the error to the conversation and retry, up
-    to `max_retries` times. On rate-limit (APIReachLimitError /
-    APIServerFlowExceedError): linear backoff (2s, 4s, 6s ... cap 8s) and
-    retry within the same `max_retries` budget.
+    Three independent retry budgets:
+    - On ValidationError: append the error to the conversation and retry, up
+      to `max_retries` times.
+    - On rate-limit (APIReachLimitError / APIServerFlowExceedError): linear
+      backoff (2s, 4s, 6s ... cap 8s), tracked separately from `max_retries`.
+    - On 5xx / network timeout (APIInternalError / APITimeoutError): exponential
+      backoff (1/2/4/8/16s) up to BSE_ZAI_5XX_RETRIES (default 5), also
+      separate from `max_retries`. Our own polling-timeout ZaiError ("did not
+      complete within Xs") is NOT retried here: it would create an infinite
+      poll.
     """
     schema_name = getattr(response_model, "__name__", str(response_model))
     convo = list(messages)
@@ -341,6 +347,9 @@ async def structured_complete(
                 model, schema_name, elapsed,
             )
             raise
+        # Server-side 5xx and network timeouts: retry separately from rate-limit
+        # and validation budgets. Our own polling ZaiError is intentionally absent
+        # from this tuple: retrying it would just re-poll the same stuck task.
         except (APIInternalError, APITimeoutError) as e:
             server_error_attempt += 1
             if server_error_attempt > _ZAI_5XX_RETRIES:

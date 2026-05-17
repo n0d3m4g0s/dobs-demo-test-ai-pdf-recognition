@@ -257,7 +257,6 @@ def test_window_timeout_override(monkeypatch):
 @pytest.mark.asyncio
 async def test_structured_complete_retries_on_5xx_then_succeeds(monkeypatch):
     """5xx errors should retry up to BSE_ZAI_5XX_RETRIES times with exp backoff."""
-    from unittest.mock import AsyncMock
     from zai.core._errors import APIInternalError
     import httpx
     from bse.llm import structured_complete, ZaiAsyncWrapper
