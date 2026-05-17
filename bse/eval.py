@@ -209,6 +209,11 @@ def _build_header_jobs(
     from bse.extract_engine import _build_header_prompt, extract_summary_from_html
     from bse.orchestrator import _HeaderResponse
 
+    # ZAI_BATCH_MODEL overrides the batch-job body model when the live
+    # Z.ai batch endpoint hasn't whitelisted text_model yet. Default
+    # falls through to the live-call model.
+    batch_model = os.environ.get("ZAI_BATCH_MODEL") or text_model
+
     schema = _HeaderResponse.model_json_schema()
     system_hint = (
         "Reply with a single JSON object that matches this schema exactly. "
@@ -231,7 +236,7 @@ def _build_header_jobs(
             jobs.append(BatchJob(
                 custom_id=custom_id,
                 body={
-                    "model": text_model,
+                    "model": batch_model,
                     "messages": [
                         {"role": "system", "content": system_hint},
                         {"role": "user", "content": prompt},

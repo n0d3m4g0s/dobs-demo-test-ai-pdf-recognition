@@ -61,6 +61,38 @@ def test_build_header_jobs_includes_html_spans_when_disabled(monkeypatch):
     assert len(sig) == 1
 
 
+def test_build_header_jobs_uses_batch_model_env(monkeypatch):
+    """ZAI_BATCH_MODEL overrides the model used in batch job bodies."""
+    monkeypatch.setattr(
+        "bse.extract_engine.extract_summary_from_html", lambda span: None,
+    )
+    monkeypatch.setattr(
+        "bse.extract_engine._build_header_prompt",
+        lambda span, bank_config=None: "fake-prompt",
+    )
+    monkeypatch.setenv("ZAI_BATCH_MODEL", "glm-4-plus")
+    spans_by_pdf = {"f.pdf": [_FakeSpan()]}
+    jobs, _ = _build_header_jobs(spans_by_pdf, text_model="glm-4.6")
+    assert len(jobs) == 1
+    assert jobs[0].body["model"] == "glm-4-plus"
+
+
+def test_build_header_jobs_falls_back_to_text_model(monkeypatch):
+    """Absent ZAI_BATCH_MODEL, body.model is the client's text_model."""
+    monkeypatch.setattr(
+        "bse.extract_engine.extract_summary_from_html", lambda span: None,
+    )
+    monkeypatch.setattr(
+        "bse.extract_engine._build_header_prompt",
+        lambda span, bank_config=None: "fake-prompt",
+    )
+    monkeypatch.delenv("ZAI_BATCH_MODEL", raising=False)
+    spans_by_pdf = {"f.pdf": [_FakeSpan()]}
+    jobs, _ = _build_header_jobs(spans_by_pdf, text_model="glm-4.6")
+    assert len(jobs) == 1
+    assert jobs[0].body["model"] == "glm-4.6"
+
+
 def _s(b: str, e: str, dt: str, dc: int, wt: str, wc: int) -> Summary:
     return Summary(
         beginning_balance=Decimal(b), ending_balance=Decimal(e),

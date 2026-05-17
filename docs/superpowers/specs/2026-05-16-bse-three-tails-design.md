@@ -14,7 +14,8 @@ Sequencing коммитов:
 1. **Коммит 1 (observation only):** Phase 2 telemetry (зафиксирован в d77606a, гипотеза "не повторилось").
 2. **Коммит 1b:** Фикс `_WindowResponse` timeout, найденный по дороге в Phase 2.1 (отдельный `BSE_WINDOW_TIMEOUT_S`, default 180s).
 3. **Коммит 2:** Phase 3 (`--no-html-fastpath` флаг).
-4. **Коммит 3:** README.md (пишется последним, чтобы знать какие флаги и env vars документировать).
+4. **Коммит 2b:** `ZAI_BATCH_MODEL` env override для обхода server-side rejection glm-4.6 в batch endpoint.
+5. **Коммит 3:** README.md (пишется последним, чтобы знать какие флаги и env vars документировать).
 
 ## Non-goals
 
@@ -339,7 +340,49 @@ Z.ai отвечает 400 на `POST /api/paas/v4/files` (purpose=batch) с те
 
 Из контрольного списка отработан только `header_jobs=N` (=10). Остальные пункты (`batch.submit batch_id=...`, `batch.poll`, `batch.fetch`, агрегаты) недостижимы без серверной поддержки glm-4.6 в batch API.
 
-Это не баг `--no-html-fastpath` и не баг батч-обёртки; это ограничение текущего deployment Z.ai (видимо, batch lag за основной model registry). Фикс не входит в scope трёх хвостов; вариант обхода (если потребуется): сделать модель батчей конфигурируемой через env (`ZAI_BATCH_MODEL`) и временно использовать одну из поддерживаемых (`glm-4-plus` либо `glm-4-air`). Отдельная задача.
+Это не баг `--no-html-fastpath` и не баг батч-обёртки; это ограничение текущего deployment Z.ai (видимо, batch lag за основной model registry).
+
+---
+
+## Commit 2b: ZAI_BATCH_MODEL override
+
+В ответ на known issue выше: разрешить пользователю явно указать модель для batch job body через env. Если переменная задана, `_build_header_jobs` подставляет её в `body.model`; иначе используется `client.text_model` как и раньше.
+
+### Fix
+
+**bse/eval.py `_build_header_jobs`:**
+
+```python
+batch_model = os.environ.get("ZAI_BATCH_MODEL") or text_model
+...
+body={
+    "model": batch_model,
+    ...
+}
+```
+
+### Tests
+
+- `test_build_header_jobs_uses_batch_model_env`: `monkeypatch.setenv("ZAI_BATCH_MODEL", "glm-4-plus")`, builds jobs, assert `jobs[0].body["model"] == "glm-4-plus"`.
+- `test_build_header_jobs_falls_back_to_text_model`: env unset, assert `jobs[0].body["model"] == text_model` (existing behaviour).
+
+### Verification
+
+- Повторный `bse eval data/ixonia_etalon.yaml --batch --no-html-fastpath` с `ZAI_BATCH_MODEL=glm-4-plus`. Цель: пройти upload, увидеть batch.poll и batch.fetch, записать метрики (даже если ниже baseline).
+
+### Live batch verification with ZAI_BATCH_MODEL (2026-05-17, data: Ixonia)
+
+`ZAI_BATCH_MODEL=glm-4-plus bse eval data/ixonia_etalon.yaml --batch --no-html-fastpath`:
+
+- header_jobs=10
+- batch_id=N/A (upload rejected)
+- terminal_status=N/A
+- wall-clock: ~2s (fail-fast на upload)
+- aggregate: N/A (run завершился исключением до запуска batch)
+- log: /tmp/eval_batch_override.log
+
+Z.ai вернул `HTTP 400` на `POST /api/paas/v4/files`:
+`"code":"1210","message":"модель glm-4-plus и url /v1/chat/completions не совпадают"`. Иначе говоря, `glm-4-plus` не поддерживает `chat/completions`-эндпоинт, который требуется батчем. ENV-override отрабатывает корректно (модель подставилась в job body и улетела на сервер), но допустимого имени модели для batch endpoint Z.ai в текущем deployment у нас всё ещё нет: `glm-4.6` отвергается белым списком, `glm-4-plus` отвергается URL-mismatch'ем. Дальнейший подбор модели вне scope этой задачи; статус: DONE_WITH_CONCERNS.
 
 ---
 
