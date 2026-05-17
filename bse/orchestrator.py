@@ -22,7 +22,10 @@ from bse.bank_config import autodiscover_bank, detect_bank, load_bank_configs
 from bse.extract_engine import extract_statement
 from bse.ingest import ingest_document
 from bse.ingest import OCRFn, VisionFn
-from bse.llm import LLMClient, ocr_page_sync, structured_complete, vision_page_sync
+from bse.llm import (
+    LLMClient, WINDOW_TIMEOUT_S, ocr_page_sync, structured_complete,
+    vision_page_sync,
+)
 from bse.schemas import (
     Account, BankConfig, BankConfigCandidate, Document, ExtractionResult,
     Page, Period, Reconciliation, SegmentationResult, Statement, StatementSpan,
@@ -166,6 +169,7 @@ def make_live_agent(cache_dir: Path | None = None) -> StatementExtractionAgent:
             wrapper, response_model=_WindowResponse,
             messages=[{"role": "user", "content": prompt}],
             model=client.text_model,
+            timeout_s=WINDOW_TIMEOUT_S,
         )
         return w.transactions
 

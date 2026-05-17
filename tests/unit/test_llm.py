@@ -234,3 +234,21 @@ async def test_ocr_page_via_api_parses_layout_response(
     assert words[0].page == 1
     assert words[0].x == 10.0
     assert words[0].w == 40.0  # 50 - 10
+
+
+def test_window_timeout_default(monkeypatch):
+    """Default of BSE_WINDOW_TIMEOUT_S is 180s."""
+    import importlib
+    monkeypatch.delenv("BSE_WINDOW_TIMEOUT_S", raising=False)
+    import bse.llm
+    importlib.reload(bse.llm)
+    assert bse.llm.WINDOW_TIMEOUT_S == 180.0
+
+
+def test_window_timeout_override(monkeypatch):
+    """BSE_WINDOW_TIMEOUT_S env var overrides default."""
+    import importlib
+    monkeypatch.setenv("BSE_WINDOW_TIMEOUT_S", "30")
+    import bse.llm
+    importlib.reload(bse.llm)
+    assert bse.llm.WINDOW_TIMEOUT_S == 30.0

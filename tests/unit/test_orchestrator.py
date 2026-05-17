@@ -119,3 +119,30 @@ def test_extract_returns_sentinel_dict_for_unreadable_document(
     assert isinstance(out, dict)
     assert out["reconciliation"]["ok"] is False
     assert out["reconciliation"]["reason"] == "document unreadable"
+
+
+def test_window_llm_uses_window_timeout():
+    """orchestrator.window_llm must pass WINDOW_TIMEOUT_S (not the default
+    LLM_CALL_TIMEOUT_S) to structured_complete.
+
+    window_llm is a closure inside make_live_agent and cannot be extracted
+    in isolation without mocking the whole Z.ai client + wrapper. A source-
+    level assertion is a pragmatic compromise that still tests the actual
+    contract: WINDOW_TIMEOUT_S is wired into the window_llm call site.
+    """
+    import inspect
+
+    import bse.orchestrator as orch_mod
+
+    src = inspect.getsource(orch_mod)
+    assert "WINDOW_TIMEOUT_S" in src, \
+        "orchestrator must import/use WINDOW_TIMEOUT_S"
+    assert (
+        "timeout_s=WINDOW_TIMEOUT_S" in src
+        or "timeout_s=llm_mod.WINDOW_TIMEOUT_S" in src
+    ), "window_llm must pass timeout_s=WINDOW_TIMEOUT_S to structured_complete"
+
+    # Sanity: window_llm closure still exists (guards against accidental rename).
+    src_factory = inspect.getsource(orch_mod.make_live_agent)
+    assert "window_llm" in src_factory, \
+        "make_live_agent must define window_llm"

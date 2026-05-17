@@ -42,6 +42,13 @@ logger = logging.getLogger(__name__)
 # whole pipeline. Adjust via env if needed.
 LLM_CALL_TIMEOUT_S = float(os.environ.get("BSE_LLM_TIMEOUT_S", "90"))
 
+# Window-extract (SLIDE map-reduce over a transaction window) issues
+# structured_complete on _WindowResponse, whose output payload (list of
+# Transaction) is longer to generate than other text calls. Live runs
+# regularly hit the 90s ceiling and lose transactions. Override with
+# BSE_WINDOW_TIMEOUT_S.
+WINDOW_TIMEOUT_S = float(os.environ.get("BSE_WINDOW_TIMEOUT_S", "180"))
+
 # Per-model concurrency caps from Z.ai's rate-limit dashboard (May 2026):
 #   GLM-4.6        : 3 concurrent
 #   GLM-4.6V       : 10 concurrent
