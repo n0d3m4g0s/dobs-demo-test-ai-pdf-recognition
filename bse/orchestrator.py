@@ -26,7 +26,7 @@ from bse.ingest import ingest_document
 from bse.ingest import OCRFn, VisionFn
 from bse.llm import (
     LLMClient, WINDOW_TIMEOUT_S, ocr_page_sync, structured_complete,
-    vision_page_sync,
+    structured_vision_complete, vision_page_sync,
 )
 from bse.schemas import (
     Account, BankConfig, BankConfigCandidate, Document, ExtractionResult,
@@ -233,6 +233,9 @@ def make_live_agent(cache_dir: Path | None = None) -> StatementExtractionAgent:
         return w.transactions
 
     async def _vision_page_call(png: bytes, prompt: str) -> _VisionPageResult:
+        # Vision models must go through the SYNC endpoint
+        # (client.chat.completions.create) because Z.ai's /async/chat/completions
+        # returns 500 for vision -- see structured_vision_complete docstring.
         data_url = f"data:image/png;base64,{base64.b64encode(png).decode()}"
         messages = [
             {"role": "user", "content": [
@@ -240,8 +243,8 @@ def make_live_agent(cache_dir: Path | None = None) -> StatementExtractionAgent:
                 {"type": "text", "text": prompt},
             ]},
         ]
-        result, _ = await structured_complete(
-            wrapper, response_model=_VisionPageResult,
+        result, _ = await structured_vision_complete(
+            client.zai(), response_model=_VisionPageResult,
             messages=messages, model=client.vision_model,
         )
         return result

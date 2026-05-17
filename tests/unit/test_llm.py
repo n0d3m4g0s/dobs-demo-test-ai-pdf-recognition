@@ -332,6 +332,84 @@ async def test_structured_complete_5xx_exhausts_after_5_retries(monkeypatch):
     assert call_count["n"] == 6
 
 
+@pytest.mark.asyncio
+async def test_structured_vision_complete_uses_sync_endpoint_no_response_format(monkeypatch):
+    """vision_repair должен идти через sync chat.completions.create (не async),
+    потому что Z.ai vision не поддерживается на /async/chat/completions
+    (возвращает 500). Также: response_format не передаётся вообще, _strip_fences
+    извлекает JSON из обёрнутого ответа (special tokens, prose, fences).
+    """
+    from bse.llm import structured_vision_complete
+    from types import SimpleNamespace
+
+    class _Resp(BaseModel):
+        x: int
+
+    captured_call_args = {}
+
+    def fake_sync_create(**kwargs):
+        captured_call_args.update(kwargs)
+        msg = SimpleNamespace(content='<|begin_of_box|>{"x": 11}<|end_of_box|>')
+        choice = SimpleNamespace(message=msg)
+        usage = SimpleNamespace(prompt_tokens=20, completion_tokens=8)
+        return SimpleNamespace(choices=[choice], usage=usage)
+
+    fake_chat = SimpleNamespace(completions=SimpleNamespace(create=fake_sync_create))
+    fake_client = SimpleNamespace(chat=fake_chat)
+
+    obj, usage = await structured_vision_complete(
+        fake_client, response_model=_Resp,
+        messages=[{"role": "user", "content": [{"type": "text", "text": "x"}]}],
+        model="glm-4.6v-flashx",
+    )
+    assert obj.x == 11
+    # response_format MUST NOT be in the sync call args (or must be None)
+    assert "response_format" not in captured_call_args or captured_call_args.get("response_format") is None
+    assert captured_call_args.get("model") == "glm-4.6v-flashx"
+    assert usage.input_tokens == 20
+    assert usage.output_tokens == 8
+
+
+@pytest.mark.asyncio
+async def test_structured_vision_complete_retries_on_5xx(monkeypatch):
+    """5xx ретраи работают и в vision path."""
+    from bse.llm import structured_vision_complete
+    from zai.core._errors import APIInternalError
+    from types import SimpleNamespace
+    import httpx
+
+    class _Resp(BaseModel):
+        x: int
+
+    call_count = {"n": 0}
+
+    def fake_sync_create(**kwargs):
+        call_count["n"] += 1
+        if call_count["n"] <= 2:
+            req = httpx.Request("POST", "https://api.z.ai/test")
+            raise APIInternalError(
+                "Error code: 500", response=httpx.Response(500, request=req),
+            )
+        msg = SimpleNamespace(content='{"x": 42}')
+        choice = SimpleNamespace(message=msg)
+        usage = SimpleNamespace(prompt_tokens=10, completion_tokens=5)
+        return SimpleNamespace(choices=[choice], usage=usage)
+
+    fake_chat = SimpleNamespace(completions=SimpleNamespace(create=fake_sync_create))
+    fake_client = SimpleNamespace(chat=fake_chat)
+
+    async def fake_sleep(_s): pass
+    monkeypatch.setattr("bse.llm.asyncio.sleep", fake_sleep)
+
+    obj, _ = await structured_vision_complete(
+        fake_client, response_model=_Resp,
+        messages=[{"role": "user", "content": "x"}],
+        model="glm-4.6v-flashx",
+    )
+    assert obj.x == 42
+    assert call_count["n"] == 3
+
+
 def test_strip_fences_handles_glm_special_tokens():
     """GLM-4.5V / 4.6V иногда оборачивают output в <|begin_of_box|>...<|end_of_box|>
     несмотря на инструкцию вернуть голый JSON. Также бывает prose до/после.

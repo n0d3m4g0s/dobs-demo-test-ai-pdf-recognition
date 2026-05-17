@@ -486,6 +486,142 @@ async def structured_complete(
     raise last_validation_error
 
 
+async def structured_vision_complete(
+    zai_client, *,
+    response_model: type[T],
+    messages: list[dict],
+    model: str,
+    max_retries: int = 2,
+    timeout_s: float = LLM_CALL_TIMEOUT_S,
+) -> tuple[T, Usage]:
+    """Structured chat completion for vision models via the sync endpoint.
+
+    Z.ai vision models (glm-4.6v, glm-4.6v-flashx, glm-4.6v-flash, glm-4.5v,
+    glm-5v-turbo) return 500 Internal Server Error on the async chat endpoint
+    (/async/chat/completions used by structured_complete via
+    client.chat.asyncCompletions.create). The supported route is the sync
+    /chat/completions endpoint via client.chat.completions.create. This
+    function wraps that sync call with the same retry policies as
+    structured_complete (validation, rate-limit, 5xx), runs it on a thread to
+    avoid blocking the event loop, and uses the same _strip_fences defensive
+    JSON extraction.
+
+    response_format is never passed: vision endpoints don't accept it (see
+    docs.z.ai/api-reference/llm/chat-completion, ChatCompletionVisionRequest
+    has no response_format field).
+    """
+    schema_name = getattr(response_model, "__name__", str(response_model))
+    convo = list(messages)
+    # Prepend schema hint so the model knows the contract even without
+    # response_format enforcement.
+    convo = [{"role": "system", "content": _schema_hint(response_model)}, *convo]
+
+    sem = _pick_semaphore(model)
+    started = time.monotonic()
+    logger.info(
+        "structured_vision_complete.start model=%s schema=%s max_retries=%d timeout_s=%.1f",
+        model, schema_name, max_retries, timeout_s,
+    )
+
+    total_usage = Usage(input_tokens=0, output_tokens=0, cost_usd=0.0)
+    last_validation_error: ValidationError | None = None
+    attempt = 0
+    rate_limit_attempt = 0
+    server_error_attempt = 0
+    while attempt <= max_retries:
+        try:
+            async with sem:
+                completion = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        zai_client.chat.completions.create,
+                        model=model, messages=convo,
+                    ),
+                    timeout=timeout_s + 5.0,
+                )
+        except (APIReachLimitError, APIServerFlowExceedError) as e:
+            rate_limit_attempt += 1
+            backoff = min(2.0 * rate_limit_attempt, 8.0)
+            logger.warning(
+                "structured_vision_complete.rate_limited model=%s schema=%s attempt=%d backoff=%.1fs err=%s",
+                model, schema_name, rate_limit_attempt, backoff, type(e).__name__,
+            )
+            await asyncio.sleep(backoff)
+            continue
+        except asyncio.TimeoutError:
+            elapsed = time.monotonic() - started
+            logger.error(
+                "structured_vision_complete.timeout model=%s schema=%s elapsed=%.1fs",
+                model, schema_name, elapsed,
+            )
+            raise
+        except (APIInternalError, APITimeoutError) as e:
+            server_error_attempt += 1
+            if server_error_attempt > _ZAI_5XX_RETRIES:
+                logger.error(
+                    "structured_vision_complete.5xx_exhausted model=%s schema=%s "
+                    "attempts=%d err=%s",
+                    model, schema_name, server_error_attempt, type(e).__name__,
+                )
+                raise
+            backoff = min(2.0 ** (server_error_attempt - 1), 16.0)
+            logger.warning(
+                "structured_vision_complete.5xx_retry model=%s schema=%s attempt=%d "
+                "backoff=%.1fs err=%s",
+                model, schema_name, server_error_attempt, backoff, type(e).__name__,
+            )
+            await asyncio.sleep(backoff)
+            continue
+        except Exception as e:
+            elapsed = time.monotonic() - started
+            logger.error(
+                "structured_vision_complete.error model=%s schema=%s elapsed=%.1fs err=%s: %s",
+                model, schema_name, elapsed, type(e).__name__, str(e)[:200],
+            )
+            raise
+
+        total_usage = total_usage + Usage.from_response(
+            completion, GLM_4_6_INPUT_USD, GLM_4_6_OUTPUT_USD,
+        )
+        content = ""
+        if completion.choices:
+            content = completion.choices[0].message.content or ""
+        content = _strip_fences(content)
+        try:
+            obj = response_model.model_validate_json(content)
+        except ValidationError as ve:
+            last_validation_error = ve
+            attempt += 1
+            if attempt > max_retries:
+                logger.error(
+                    "structured_vision_complete.validation_exhausted model=%s schema=%s attempts=%d err=%s",
+                    model, schema_name, attempt, str(ve)[:300],
+                )
+                raise
+            logger.warning(
+                "structured_vision_complete.validation_retry model=%s schema=%s attempt=%d err=%s",
+                model, schema_name, attempt, str(ve)[:200],
+            )
+            convo = [
+                *convo,
+                {"role": "assistant", "content": content},
+                {"role": "user", "content": (
+                    "Your last reply did not match the required schema. "
+                    f"Validation errors: {ve.errors()}\n"
+                    "Re-emit a single JSON object that matches the schema, with no prose."
+                )},
+            ]
+            continue
+        logger.info(
+            "structured_vision_complete.ok model=%s schema=%s elapsed=%.1fs in_tok=%d out_tok=%d cost=$%.4f",
+            model, schema_name, time.monotonic() - started,
+            total_usage.input_tokens, total_usage.output_tokens, total_usage.cost_usd,
+        )
+        return obj, total_usage
+
+    assert last_validation_error is not None
+    raise last_validation_error
+
+
 def render_page_png(pdf_path: Path, page_number: int, dpi: int = 200) -> bytes:
     """Render a single PDF page as PNG bytes.
 
