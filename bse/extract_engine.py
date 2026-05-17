@@ -735,7 +735,16 @@ async def extract_statement(
     # OCR HTML. Skips header_llm entirely on Ixonia-style statements,
     # avoiding the LLM rate-limit failure mode that erases summary
     # information when the API is busy.
-    summary_from_html = extract_summary_from_html(span)
+    #
+    # BSE_DISABLE_HTML_FASTPATH=1 forces the LLM path even when the HTML
+    # summary is available -- used by `bse eval --no-html-fastpath` to
+    # exercise the real header_llm / batch endpoint on Ixonia-style
+    # bundles.
+    import os
+    _disable_html_fastpath = os.environ.get("BSE_DISABLE_HTML_FASTPATH") == "1"
+    summary_from_html = (
+        None if _disable_html_fastpath else extract_summary_from_html(span)
+    )
     header: HeaderResult | None = None
     if summary_from_html is not None:
         from bse.schemas import Period
@@ -801,7 +810,9 @@ async def extract_statement(
     # Fast path: parse transactions deterministically from OCR-emitted HTML
     # tables when available. Falls through to LLM SLIDE if no parseable
     # table is found in the span.
-    html_txs = extract_transactions_from_html(span)
+    html_txs = (
+        None if _disable_html_fastpath else extract_transactions_from_html(span)
+    )
     used_html = html_txs is not None and len(html_txs) > 0
     if used_html:
         txs = html_txs

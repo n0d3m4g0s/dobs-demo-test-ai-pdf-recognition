@@ -471,6 +471,50 @@ def test_extract_summary_from_html_returns_none_without_table():
     assert extract_summary_from_html(span) is None
 
 
+@pytest.mark.asyncio
+async def test_disable_html_fastpath_env_skips_summary_shortcut(monkeypatch):
+    """When BSE_DISABLE_HTML_FASTPATH=1, extract_statement should NOT
+    return the HTML-derived summary even if extract_summary_from_html
+    returns a non-None value; it should fall through to header_llm."""
+    from bse import extract_engine as ee
+
+    fake_summary = Summary(
+        beginning_balance=Decimal(100), ending_balance=Decimal(100),
+        deposits_total=Decimal(0), deposits_count=0,
+        withdrawals_total=Decimal(0), withdrawals_count=0,
+    )
+
+    monkeypatch.setenv("BSE_DISABLE_HTML_FASTPATH", "1")
+    monkeypatch.setattr(ee, "extract_summary_from_html", lambda span: fake_summary)
+    monkeypatch.setattr(ee, "extract_transactions_from_html", lambda span: [])
+
+    called = {"header_llm": 0}
+
+    async def fake_header_llm(prompt):
+        called["header_llm"] += 1
+        return (
+            Account(
+                bank="X", account_last4="1",
+                period=Period(start=date(2026, 1, 1), end=date(2026, 1, 31)),
+            ),
+            fake_summary,
+        )
+
+    span = StatementSpan(
+        pages=[Page(number=1, text="x", words=[], source="ocr", confidence=1.0)],
+        bank_name="X", account_last4="1",
+    )
+
+    async def window_llm(_p):
+        return []
+
+    await ee.extract_statement(
+        span, bank_config=None,
+        header_llm=fake_header_llm, window_llm=window_llm,
+    )
+    assert called["header_llm"] == 1
+
+
 def test_extract_transactions_from_html_skips_recovery_when_ambiguous():
     """If we can't find a balance anchor after the broken row, leave the
     row with no inferred amount (will surface via reconciliation.ok=False).

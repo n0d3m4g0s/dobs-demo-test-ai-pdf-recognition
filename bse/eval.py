@@ -115,39 +115,46 @@ def _score_one(entry: dict, target: dict | None) -> dict:
     }
 
 
-def run_eval(etalon_path: Path) -> dict:
-    rows = yaml.safe_load(etalon_path.read_text())
-    by_pdf: dict[str, list[dict]] = {}
-    for r in rows:
-        by_pdf.setdefault(r["pdf"], []).append(r)
+def run_eval(etalon_path: Path, *, disable_html_fastpath: bool = False) -> dict:
+    import os
+    if disable_html_fastpath:
+        os.environ["BSE_DISABLE_HTML_FASTPATH"] = "1"
+    try:
+        rows = yaml.safe_load(etalon_path.read_text())
+        by_pdf: dict[str, list[dict]] = {}
+        for r in rows:
+            by_pdf.setdefault(r["pdf"], []).append(r)
 
-    statement_reports: list[dict] = []
-    for pdf, entries in by_pdf.items():
-        extracted = _extract_fn(pdf)
-        for entry in entries:
-            target = _find_target(
-                extracted,
-                account_last4=str(entry["account_last4"]),
-                period_start=str(entry["period_start"]),
-            )
-            statement_reports.append(_score_one(entry, target))
+        statement_reports: list[dict] = []
+        for pdf, entries in by_pdf.items():
+            extracted = _extract_fn(pdf)
+            for entry in entries:
+                target = _find_target(
+                    extracted,
+                    account_last4=str(entry["account_last4"]),
+                    period_start=str(entry["period_start"]),
+                )
+                statement_reports.append(_score_one(entry, target))
 
-    total = len(statement_reports)
-    balance_ok = sum(1 for r in statement_reports if r["balance_pass"])
-    field_diffs = [d for r in statement_reports for d in r["summary_diff"]
-                   if d["match"] is not None]
-    summary_score = (sum(1 for d in field_diffs if d["match"]) / len(field_diffs)
-                     if field_diffs else 0.0)
-    tx_count_match = sum(1 for r in statement_reports if r.get("tx_count_match"))
-    return {
-        "statements": statement_reports,
-        "aggregate": {
-            "balance_pass_rate": balance_ok / total if total else 0.0,
-            "summary_match_score": summary_score,
-            "tx_count_match_rate": tx_count_match / total if total else 0.0,
-            "n_statements": total,
-        },
-    }
+        total = len(statement_reports)
+        balance_ok = sum(1 for r in statement_reports if r["balance_pass"])
+        field_diffs = [d for r in statement_reports for d in r["summary_diff"]
+                       if d["match"] is not None]
+        summary_score = (sum(1 for d in field_diffs if d["match"]) / len(field_diffs)
+                         if field_diffs else 0.0)
+        tx_count_match = sum(1 for r in statement_reports if r.get("tx_count_match"))
+        return {
+            "statements": statement_reports,
+            "aggregate": {
+                "balance_pass_rate": balance_ok / total if total else 0.0,
+                "summary_match_score": summary_score,
+                "tx_count_match_rate": tx_count_match / total if total else 0.0,
+                "n_statements": total,
+            },
+        }
+    finally:
+        if disable_html_fastpath:
+            os.environ.pop("BSE_DISABLE_HTML_FASTPATH", None)
 
 
 # -- Batch path --------------------------------------------------------------
@@ -165,12 +172,19 @@ def run_eval(etalon_path: Path) -> dict:
 
 def _build_header_jobs(
     spans_by_pdf: dict[str, list], text_model: str,
+    *,
+    disable_html_fastpath: bool = False,
 ) -> tuple[list, dict[str, str]]:
     """For each span that has no HTML Balance Summary, build a BatchJob.
 
     Returns (jobs, signature_by_custom_id) where signature_by_custom_id
     maps each batch job's custom_id to a stable span signature used by
     the wrapped header_llm to look up the response.
+
+    When ``disable_html_fastpath`` is True the HTML Balance Summary skip
+    is bypassed: every span produces a job, exercising the live LLM (or
+    batch endpoint) even on bundles where the deterministic HTML
+    extractor would have answered first.
     """
     from bse.batch import BatchJob, header_span_signature
     from bse.extract_engine import _build_header_prompt, extract_summary_from_html
@@ -187,7 +201,7 @@ def _build_header_jobs(
     seen_signatures: set[str] = set()
     for pdf, spans in spans_by_pdf.items():
         for idx, span in enumerate(spans):
-            if extract_summary_from_html(span) is not None:
+            if not disable_html_fastpath and extract_summary_from_html(span) is not None:
                 continue
             sig = header_span_signature(pdf, span.account_last4, span.period_start)
             if sig in seen_signatures:
@@ -210,7 +224,9 @@ def _build_header_jobs(
     return jobs, signature_by_custom_id
 
 
-async def run_eval_via_batch(etalon_path: Path) -> dict:
+async def run_eval_via_batch(
+    etalon_path: Path, *, disable_html_fastpath: bool = False,
+) -> dict:
     """Same metrics as `run_eval` but routes header LLM calls through the
     Z.ai batch endpoint instead of live async polling.
 
@@ -218,13 +234,23 @@ async def run_eval_via_batch(etalon_path: Path) -> dict:
     relaxed rate limits matter more than wall-time latency. Falls back to
     the live path for spans whose deterministic HTML summary already
     works (no batch job needed).
+
+    When ``disable_html_fastpath`` is True, the HTML Balance Summary /
+    transactions short-circuits are bypassed throughout the pipeline
+    (eval + extract_engine). This is the only way to exercise the real
+    Z.ai batch endpoint on bundles where every span has an HTML summary
+    (which would otherwise produce zero header_jobs).
     """
+    import os
     from bse import extract as live_extract
     from bse.batch import header_span_signature, submit_and_wait
     from bse.ingest import ingest_document
     from bse.llm import LLMClient
     from bse.orchestrator import _HeaderResponse, make_live_agent
     from bse.segment import segment_bundle
+
+    if disable_html_fastpath:
+        os.environ["BSE_DISABLE_HTML_FASTPATH"] = "1"
 
     rows = yaml.safe_load(etalon_path.read_text())
     pdfs = sorted({r["pdf"] for r in rows})
@@ -242,6 +268,7 @@ async def run_eval_via_batch(etalon_path: Path) -> dict:
 
     jobs, sig_by_id = _build_header_jobs(
         spans_by_pdf, text_model=client.text_model,
+        disable_html_fastpath=disable_html_fastpath,
     )
     logger.info(
         "run_eval_via_batch ingested pdfs=%d spans=%d header_jobs=%d",
@@ -347,6 +374,10 @@ async def run_eval_via_batch(etalon_path: Path) -> dict:
     summary_score = (sum(1 for d in field_diffs if d["match"]) / len(field_diffs)
                      if field_diffs else 0.0)
     tx_count_match = sum(1 for r in statement_reports if r.get("tx_count_match"))
+
+    if disable_html_fastpath:
+        os.environ.pop("BSE_DISABLE_HTML_FASTPATH", None)
+
     return {
         "statements": statement_reports,
         "aggregate": {

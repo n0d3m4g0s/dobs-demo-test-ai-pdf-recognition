@@ -1,7 +1,57 @@
+from dataclasses import dataclass, field
+from datetime import date
 from decimal import Decimal
 
-from bse.eval import compare_summary, run_eval, summary_match_score
+from bse.eval import _build_header_jobs, compare_summary, run_eval, summary_match_score
 from bse.schemas import Summary
+
+
+@dataclass
+class _FakeSpan:
+    """Minimal StatementSpan stub. extract_summary_from_html is monkeypatched
+    so the actual attributes don't matter much; we just need an object
+    that has account_last4 and period_start for header_span_signature."""
+    account_last4: str | None = "1234"
+    period_start: object = field(default_factory=lambda: date(2026, 1, 1))
+    period_end: object = field(default_factory=lambda: date(2026, 1, 31))
+    bank_name: str | None = "X"
+    pages: list = field(default_factory=list)
+
+
+def test_build_header_jobs_skips_html_spans_by_default(monkeypatch):
+    """Default behaviour (matches existing): spans with HTML summary are
+    skipped."""
+    monkeypatch.setattr(
+        "bse.extract_engine.extract_summary_from_html",
+        lambda span: object(),  # non-None means "HTML fast-path wins"
+    )
+    monkeypatch.setattr(
+        "bse.extract_engine._build_header_prompt",
+        lambda span, bank_config=None: "fake-prompt",
+    )
+    spans_by_pdf = {"f.pdf": [_FakeSpan()]}
+    jobs, sig = _build_header_jobs(spans_by_pdf, text_model="glm-4.6")
+    assert jobs == []
+    assert sig == {}
+
+
+def test_build_header_jobs_includes_html_spans_when_disabled(monkeypatch):
+    """disable_html_fastpath=True forces a job even when HTML summary
+    would have short-circuited the header_llm call."""
+    monkeypatch.setattr(
+        "bse.extract_engine.extract_summary_from_html",
+        lambda span: object(),
+    )
+    monkeypatch.setattr(
+        "bse.extract_engine._build_header_prompt",
+        lambda span, bank_config=None: "fake-prompt",
+    )
+    spans_by_pdf = {"f.pdf": [_FakeSpan()]}
+    jobs, sig = _build_header_jobs(
+        spans_by_pdf, text_model="glm-4.6", disable_html_fastpath=True,
+    )
+    assert len(jobs) == 1
+    assert len(sig) == 1
 
 
 def _s(b: str, e: str, dt: str, dc: int, wt: str, wc: int) -> Summary:

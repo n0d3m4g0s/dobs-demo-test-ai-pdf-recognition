@@ -22,6 +22,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="Route header LLM calls through the Z.ai batch endpoint. "
              "Slower wall-clock (24h SLA) but cheaper for large bundles.",
     )
+    ev.add_argument(
+        "--no-html-fastpath", action="store_true",
+        help="Disable HTML Balance Summary fast-path so header_llm runs "
+             "through the LLM (and the batch endpoint, if --batch is set). "
+             "Lowers metrics but exercises the full LLM path for verification.",
+    )
 
     return parser.parse_args(argv)
 
@@ -34,13 +40,14 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(out, indent=2, default=str))
         return 0
     if ns.cmd == "eval":
+        kw = {"disable_html_fastpath": ns.no_html_fastpath}
         if ns.batch:
             import asyncio
             from bse.eval import run_eval_via_batch
-            report = asyncio.run(run_eval_via_batch(Path(ns.etalon)))
+            report = asyncio.run(run_eval_via_batch(Path(ns.etalon), **kw))
         else:
             from bse.eval import run_eval
-            report = run_eval(Path(ns.etalon))
+            report = run_eval(Path(ns.etalon), **kw)
         print(json.dumps(report, indent=2, default=str))
         return 0
     return 1
