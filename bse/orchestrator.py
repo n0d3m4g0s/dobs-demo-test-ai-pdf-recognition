@@ -9,6 +9,8 @@ ExtractFn                 -- type alias for the per-statement callback
 from __future__ import annotations
 
 import asyncio
+import logging
+import os
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -32,6 +34,8 @@ from bse.schemas import (
     Summary, Transaction,
 )
 from bse.segment import segment_bundle
+
+logger = logging.getLogger(__name__)
 
 ExtractFn = Callable[[StatementSpan], Awaitable[Statement]]
 
@@ -129,23 +133,70 @@ class StatementExtractionAgent:
         # The semaphore here is process-scoped and small enough that the
         # underlying structured_complete semaphore (BSE_LLM_MAX_CONCURRENCY)
         # stays the binding limit on requests-in-flight.
-        import os
         max_par = int(os.environ.get("BSE_STATEMENT_CONCURRENCY", "2"))
         sem = asyncio.Semaphore(max_par)
 
+        _statement_timeout_s = float(os.environ.get("BSE_STATEMENT_TIMEOUT_S", "600"))
+
         async def _run_one(span):
             async with sem:
-                return await self.extract_fn(span)
+                return await asyncio.wait_for(
+                    self.extract_fn(span), timeout=_statement_timeout_s,
+                )
 
-        statements = await asyncio.gather(*(_run_one(s) for s in spans))
+        raw_results = await asyncio.gather(
+            *(_run_one(s) for s in spans), return_exceptions=True,
+        )
+        statements: list[Statement] = []
+        for span, result in zip(spans, raw_results):
+            if isinstance(result, BaseException):
+                logger.error(
+                    "statement_extraction_failed span=%s..%s last4=%s err=%s: %s",
+                    span.period_start, span.period_end, span.account_last4,
+                    type(result).__name__, str(result)[:200],
+                )
+                statements.append(_failure_sentinel(span, result))
+            else:
+                statements.append(result)
         return ExtractionResult(
-            statements=list(statements),
+            statements=statements,
             bundle=len(statements) > 1,
             document_md5=doc.md5,
             total_pages=len(doc.pages),
             total_extraction_seconds=time.monotonic() - started,
             total_cost_usd=0.0,
         )
+
+
+def _failure_sentinel(span: StatementSpan, error: BaseException) -> Statement:
+    """Build a Statement that surfaces a per-span extraction failure.
+
+    Used when extract_fn raises (timeout, unhandled API error, etc.) so the
+    failing span becomes one slot in the bundle output instead of killing
+    every sibling statement. reconciliation.ok=False signals downstream
+    consumers (CLI/web/eval) to flag this for human review.
+    """
+    return Statement.unvalidated(
+        account=Account(
+            bank=span.bank_name,
+            account_last4=span.account_last4,
+            period=Period(
+                start=span.period_start or date.today(),
+                end=span.period_end or date.today(),
+            ),
+        ),
+        summary=Summary(
+            beginning_balance=Decimal(0), ending_balance=Decimal(0),
+            deposits_total=Decimal(0), deposits_count=0,
+            withdrawals_total=Decimal(0), withdrawals_count=0,
+        ),
+        transactions=[],
+        reconciliation=Reconciliation(
+            ok=False, delta=Decimal(0), iterations=0,
+            reason=f"extraction failed: {type(error).__name__}: {str(error)[:200]}",
+        ),
+        confidence=0.0,
+    )
 
 
 def make_live_agent(cache_dir: Path | None = None) -> StatementExtractionAgent:

@@ -121,6 +121,98 @@ def test_extract_returns_sentinel_dict_for_unreadable_document(
     assert out["reconciliation"]["reason"] == "document unreadable"
 
 
+@pytest.mark.asyncio
+async def test_bundle_survives_one_failing_statement(tmp_path):
+    """Один statement, у которого extract_fn кидает исключение, должен
+    превратиться в sentinel; остальные доходят нормально.
+    """
+    from unittest.mock import patch
+
+    import bse.orchestrator as orch
+
+    call_count = {"n": 0}
+
+    async def flaky_extract(span: StatementSpan) -> Statement:
+        call_count["n"] += 1
+        if call_count["n"] == 1:
+            raise RuntimeError("simulated extraction failure")
+        return Statement(
+            account=Account(
+                bank=None, account_last4="0001",
+                period=Period(start=date(2025, 1, 1), end=date(2025, 1, 31)),
+            ),
+            summary=Summary(
+                beginning_balance=Decimal(0), ending_balance=Decimal(0),
+                deposits_total=Decimal(0), deposits_count=0,
+                withdrawals_total=Decimal(0), withdrawals_count=0,
+            ),
+            transactions=[],
+            reconciliation=Reconciliation(ok=True, delta=Decimal(0), iterations=0),
+        )
+
+    fake_doc = Document(
+        pages=[Page(number=1, text="x", words=[], source="text_layer", confidence=1.0)],
+        md5="deadbeef",
+    )
+    span1 = StatementSpan(pages=fake_doc.pages, account_last4="0001")
+    span2 = StatementSpan(pages=fake_doc.pages, account_last4="0002")
+
+    async def fake_segment(doc, llm_fallback=None):
+        return [span1, span2]
+
+    with patch.object(orch, "ingest_document", lambda *a, **k: fake_doc), \
+         patch.object(orch, "segment_bundle", fake_segment), \
+         patch.object(orch, "load_bank_configs", lambda d: []):
+        agent = StatementExtractionAgent(extract_fn=flaky_extract)
+        result = await agent.run(tmp_path / "fake.pdf")
+
+    assert len(result.statements) == 2
+    # First statement: sentinel for failure
+    s1 = result.statements[0]
+    assert s1.reconciliation.ok is False
+    assert "extraction failed" in (s1.reconciliation.reason or "")
+    assert s1.confidence == 0.0
+    # Second statement: normal
+    s2 = result.statements[1]
+    assert s2.reconciliation.ok is True
+    assert s2.account.account_last4 == "0001"  # from the stub
+
+
+@pytest.mark.asyncio
+async def test_per_statement_timeout_becomes_sentinel(tmp_path, monkeypatch):
+    """Если extract_fn висит дольше BSE_STATEMENT_TIMEOUT_S — sentinel."""
+    import asyncio as _asyncio
+    from unittest.mock import patch
+
+    import bse.orchestrator as orch
+
+    monkeypatch.setenv("BSE_STATEMENT_TIMEOUT_S", "0.1")  # 100ms
+
+    fake_doc = Document(
+        pages=[Page(number=1, text="x", words=[], source="text_layer", confidence=1.0)],
+        md5="deadbeef",
+    )
+    span = StatementSpan(pages=fake_doc.pages, account_last4="0001")
+
+    async def slow_extract(span):
+        await _asyncio.sleep(5.0)  # дольше timeout
+        raise AssertionError("should have been cancelled")
+
+    async def fake_segment(doc, llm_fallback=None):
+        return [span]
+
+    with patch.object(orch, "ingest_document", lambda *a, **k: fake_doc), \
+         patch.object(orch, "segment_bundle", fake_segment), \
+         patch.object(orch, "load_bank_configs", lambda d: []):
+        agent = StatementExtractionAgent(extract_fn=slow_extract)
+        result = await agent.run(tmp_path / "fake.pdf")
+
+    assert len(result.statements) == 1
+    s = result.statements[0]
+    assert s.reconciliation.ok is False
+    assert "TimeoutError" in (s.reconciliation.reason or "")
+
+
 def test_window_llm_uses_window_timeout():
     """orchestrator.window_llm must pass WINDOW_TIMEOUT_S (not the default
     LLM_CALL_TIMEOUT_S) to structured_complete.
