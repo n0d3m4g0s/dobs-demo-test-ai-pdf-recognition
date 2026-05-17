@@ -72,7 +72,9 @@ python -m bse eval <etalon.yaml>
 | `BSE_EXTRACT_TIMEOUT_S` | `3600` | внешний safety-net на весь `extract()` (cold-cache bundle на 100+ страниц с OCR cascade) |
 | `BSE_ZAI_5XX_RETRIES` | `5` | число exp-backoff попыток (1/2/4/8/16s) на `APIInternalError` (500) и `APITimeoutError`; rate-limit и validation имеют свои отдельные политики |
 | `BSE_TEXT_MAX_CONCURRENCY` | `3` | concurrent GLM-4.6 calls (alias: `BSE_LLM_MAX_CONCURRENCY`) |
-| `BSE_VISION_MAX_CONCURRENCY` | `10` | concurrent GLM-4.6V calls |
+| `BSE_VISION_MAX_CONCURRENCY` | `3` | concurrent vision calls (default подобран под `glm-4.6v-flashx` limit 3) |
+| `BSE_VISION_MODEL` | `glm-4.6v-flashx` | vision-модель для repair pass; FlashX в 7.5x дешевле полной `glm-4.6v` |
+| `BSE_TEXT_MODEL` | `glm-4.6` | text-модель для header/SLIDE LLM |
 | `BSE_OCR_MAX_CONCURRENCY` | `2` | concurrent GLM-OCR calls |
 | `BSE_STATEMENT_CONCURRENCY` | `2` | параллельных statements в bundle eval |
 | `BSE_ZAI_MAX_RETRIES` | `3` | httpx-level retries в `ZaiClient` |

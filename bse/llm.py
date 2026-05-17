@@ -64,7 +64,7 @@ _TEXT_CONCURRENCY = int(
     os.environ.get("BSE_TEXT_MAX_CONCURRENCY")
     or os.environ.get("BSE_LLM_MAX_CONCURRENCY", "3")
 )
-_VISION_CONCURRENCY = int(os.environ.get("BSE_VISION_MAX_CONCURRENCY", "10"))
+_VISION_CONCURRENCY = int(os.environ.get("BSE_VISION_MAX_CONCURRENCY", "3"))
 
 # 5xx / network errors from Z.ai are transient; exponential-backoff retry
 # them before giving up. Distinct from rate-limit retries (different cause,
@@ -113,7 +113,11 @@ class LLMClient:
     api_key: str
     base_url: str
     text_model: str = "glm-4.6"
-    vision_model: str = "glm-4.6v"
+    # glm-4.6v-flashx: same 4.6V family (128K context, native tool calling),
+    # 7.5x cheaper input / 2.25x cheaper output than glm-4.6v. Concurrency
+    # limit 3 is enough for our use case (vision_repair runs at most once per
+    # problematic statement). Override via BSE_VISION_MODEL when needed.
+    vision_model: str = "glm-4.6v-flashx"
     ocr_model: str = "glm-ocr"
     _zai: ZaiClient | None = field(default=None, repr=False)
 
@@ -128,7 +132,12 @@ class LLMClient:
                 "Set it to your Z.ai API key (in .env at repo root or in your shell)."
             )
         base_url = os.environ.get("ZAI_BASE_URL", "https://api.z.ai/api/paas/v4")
-        return cls(api_key=api_key, base_url=base_url)
+        kwargs: dict = {"api_key": api_key, "base_url": base_url}
+        if (m := os.environ.get("BSE_VISION_MODEL")):
+            kwargs["vision_model"] = m
+        if (m := os.environ.get("BSE_TEXT_MODEL")):
+            kwargs["text_model"] = m
+        return cls(**kwargs)
 
     def zai(self) -> ZaiClient:
         """Lazy, cached sync ZaiClient. httpx-level retries on 5xx live here."""
