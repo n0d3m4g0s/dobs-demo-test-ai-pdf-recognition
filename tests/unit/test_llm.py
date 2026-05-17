@@ -410,6 +410,53 @@ async def test_structured_vision_complete_retries_on_5xx(monkeypatch):
     assert call_count["n"] == 3
 
 
+def test_strip_fences_handles_json_array_response():
+    """Vision models sometimes return bare arrays in markdown fences:
+    `\\`\\`\\`json\\n[...]\\n\\`\\`\\``. _strip_fences must return the array,
+    not strip everything looking for {.
+    """
+    from bse.llm import _strip_fences
+
+    # bare array in fences
+    assert _strip_fences('```json\n[1, 2, 3]\n```') == '[1, 2, 3]'
+    # array with prose before
+    assert _strip_fences('Here are the rows:\n[{"x": 1}, {"x": 2}]') == '[{"x": 1}, {"x": 2}]'
+    # array with special tokens
+    assert _strip_fences('<|begin_of_box|>[]<|end_of_box|>') == '[]'
+
+
+def test_coerce_array_to_schema_wraps_when_schema_has_single_list_field():
+    """When schema is {"transactions": [...]} and content is a bare [...],
+    the array is wrapped to match the schema."""
+    from bse.llm import _coerce_array_to_schema
+
+    class _One(BaseModel):
+        transactions: list[int]
+
+    # array gets wrapped
+    out = _coerce_array_to_schema('[1, 2, 3]', _One)
+    assert out == '{"transactions": [1, 2, 3]}'
+
+    # object passes through untouched
+    out = _coerce_array_to_schema('{"transactions": [1]}', _One)
+    assert out == '{"transactions": [1]}'
+
+    class _Multi(BaseModel):
+        a: list[int]
+        b: int
+
+    # multi-field schema: don't wrap
+    out = _coerce_array_to_schema('[1, 2]', _Multi)
+    assert out == '[1, 2]'
+
+    class _NonList(BaseModel):
+        name: str
+
+    # not a list field: don't wrap
+    out = _coerce_array_to_schema('[1, 2]', _NonList)
+    assert out == '[1, 2]'
+
+
 def test_strip_fences_handles_glm_special_tokens():
     """GLM-4.5V / 4.6V иногда оборачивают output в <|begin_of_box|>...<|end_of_box|>
     несмотря на инструкцию вернуть голый JSON. Также бывает prose до/после.

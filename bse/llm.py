@@ -299,9 +299,9 @@ def _schema_hint(model: type[BaseModel]) -> str:
 
 
 def _strip_fences(s: str) -> str:
-    """Extract a JSON object from a model reply that may have wrappers.
+    """Extract a JSON object or array from a model reply that may have wrappers.
 
-    Three patterns seen in the wild:
+    Patterns seen in the wild:
     1. Markdown fences: ```json ... ``` (any model)
     2. GLM special tokens: <|begin_of_box|> ... <|end_of_box|> (4.5V / 4.6V
        vision models, even when asked to return raw JSON)
@@ -309,9 +309,9 @@ def _strip_fences(s: str) -> str:
        that lacks response_format=json_object enforcement -- e.g. vision
        endpoints where response_format is unsupported)
 
-    Strategy: drop fence/token wrappers first, then if leftover starts with
-    non-JSON prose, find the first '{' and the matching last '}'. This keeps
-    plain-JSON inputs untouched and only kicks in when wrappers are present.
+    Strategy: drop fence/token wrappers first, then find the first '{' or
+    '[' and trim to the matching last '}' or ']'. Plain-JSON inputs pass
+    through untouched.
     """
     s = s.strip()
     if s.startswith("```"):
@@ -321,16 +321,43 @@ def _strip_fences(s: str) -> str:
         s = s.strip()
     # GLM-V models wrap output in <|begin_of_box|>...<|end_of_box|> tokens.
     s = s.replace("<|begin_of_box|>", "").replace("<|end_of_box|>", "").strip()
-    # Find a balanced JSON object inside arbitrary text (prose before/after).
-    if not s.startswith("{"):
-        start = s.find("{")
-        if start >= 0:
-            s = s[start:]
+    # Locate the JSON payload inside arbitrary surrounding prose. Pick whichever
+    # of { or [ appears first.
+    starts = [i for i in (s.find("{"), s.find("[")) if i >= 0]
+    if starts and (start := min(starts)) > 0:
+        s = s[start:]
     if s.startswith("{") and not s.endswith("}"):
         end = s.rfind("}")
         if end >= 0:
             s = s[: end + 1]
+    elif s.startswith("[") and not s.endswith("]"):
+        end = s.rfind("]")
+        if end >= 0:
+            s = s[: end + 1]
     return s.strip()
+
+
+def _coerce_array_to_schema(content: str, response_model: type[BaseModel]) -> str:
+    """If content is a bare JSON array but schema expects a single-required-list
+    object, wrap the array as that field's value. Mitigates vision models
+    that ignore the "return an object" instruction and emit bare arrays.
+
+    Returns unchanged content when no wrapping is needed (no array, schema
+    doesn't fit, etc).
+    """
+    s = content.lstrip()
+    if not s.startswith("["):
+        return content
+    schema = response_model.model_json_schema()
+    props = schema.get("properties", {}) or {}
+    required = schema.get("required", []) or list(props)
+    if len(required) != 1:
+        return content
+    only_field = required[0]
+    field_schema = props.get(only_field, {})
+    if field_schema.get("type") != "array":
+        return content
+    return json.dumps({only_field: json.loads(content)})
 
 
 # Z.ai vision endpoints reject response_format=json_object (documented only
@@ -609,20 +636,29 @@ async def structured_vision_complete(
         if completion.choices:
             content = completion.choices[0].message.content or ""
         content = _strip_fences(content)
+        # Vision models sometimes return a bare JSON array even when asked
+        # for an object with a single list field. Wrap to match schema.
+        content = _coerce_array_to_schema(content, response_model)
         try:
             obj = response_model.model_validate_json(content)
         except ValidationError as ve:
             last_validation_error = ve
             attempt += 1
+            # Log a snippet of the raw content so we can diagnose what
+            # exactly the vision model returned (sometimes wrapped formats
+            # or schema drift). Truncate to keep log readable.
+            content_snippet = content[:600].replace("\n", "\\n")
             if attempt > max_retries:
                 logger.error(
-                    "structured_vision_complete.validation_exhausted model=%s schema=%s attempts=%d err=%s",
-                    model, schema_name, attempt, str(ve)[:300],
+                    "structured_vision_complete.validation_exhausted model=%s schema=%s "
+                    "attempts=%d err=%s content_head=%r",
+                    model, schema_name, attempt, str(ve)[:300], content_snippet,
                 )
                 raise
             logger.warning(
-                "structured_vision_complete.validation_retry model=%s schema=%s attempt=%d err=%s",
-                model, schema_name, attempt, str(ve)[:200],
+                "structured_vision_complete.validation_retry model=%s schema=%s "
+                "attempt=%d err=%s content_head=%r",
+                model, schema_name, attempt, str(ve)[:200], content_snippet,
             )
             convo = [
                 *convo,

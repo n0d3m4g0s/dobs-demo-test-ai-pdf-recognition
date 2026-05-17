@@ -102,11 +102,16 @@ def _make_repair_prompt(
     return (
         "You are looking at one page of a US bank statement. List EVERY "
         "transaction row visible on this page, in the order shown.\n\n"
-        "Return strict structured JSON with one entry per row: date "
-        "(YYYY-MM-DD, infer the year from the period below), description "
-        "(verbatim, keep ACH reference numbers), deposit (the credit "
-        "column), withdrawal (the debit column), and running_balance "
-        "(the balance column). Use null for any cell that is blank.\n\n"
+        "Return a JSON OBJECT (not a bare array) with a single key "
+        '"transactions" whose value is the list. Example shape:\n'
+        '{"transactions": [{"date": "...", "description": "...", '
+        '"deposit": ..., "withdrawal": ..., "running_balance": ...}, ...]}\n\n'
+        "Each transaction entry: date (YYYY-MM-DD, infer the year from the "
+        "period below), description (verbatim, keep ACH reference numbers), "
+        "deposit (the credit column), withdrawal (the debit column), and "
+        "running_balance (the balance column). Use null for any cell that "
+        "is blank. If no transactions are visible on this page, return "
+        '{"transactions": []}.\n\n'
         f"Statement period: {span.period_start} to {span.period_end}\n\n"
         "For reference, the HTML/OCR pass already extracted these rows "
         "from this page (some may be wrong, some may be missing):\n"
