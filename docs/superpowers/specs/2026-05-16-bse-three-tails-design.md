@@ -382,7 +382,19 @@ body={
 - log: /tmp/eval_batch_override.log
 
 Z.ai вернул `HTTP 400` на `POST /api/paas/v4/files`:
-`"code":"1210","message":"модель glm-4-plus и url /v1/chat/completions не совпадают"`. Иначе говоря, `glm-4-plus` не поддерживает `chat/completions`-эндпоинт, который требуется батчем. ENV-override отрабатывает корректно (модель подставилась в job body и улетела на сервер), но допустимого имени модели для batch endpoint Z.ai в текущем deployment у нас всё ещё нет: `glm-4.6` отвергается белым списком, `glm-4-plus` отвергается URL-mismatch'ем. Дальнейший подбор модели вне scope этой задачи; статус: DONE_WITH_CONCERNS.
+`"code":"1210","message":"модель glm-4-plus и url /v1/chat/completions не совпадают"`. Иначе говоря, `glm-4-plus` не поддерживает `chat/completions`-эндпоинт, который требуется батчем. ENV-override отрабатывает корректно (модель подставилась в job body и улетела на сервер), но допустимого имени модели для batch endpoint Z.ai в текущем deployment у нас всё ещё нет: `glm-4.6` отвергается белым списком, `glm-4-plus` отвергается URL-mismatch'ем.
+
+### Корневая причина: SDK ↔ deployment рассинхрон
+
+Уточнение через docs.z.ai (`/api-reference/llm/chat-completion`): синхронный chat endpoint живёт на `/paas/v4/chat/completions`, не на `/v1/chat/completions`. zai-sdk 0.2.2 `batches.create()` принимает `endpoint` как Literal: только `'/v1/chat/completions'` или `'/v1/embeddings'` (`zai/types/batch/batch_create_params.py:15`). Сервер же на этом deployment отвергает любые chat-модели (`glm-4.6`, `glm-4-plus`, `glm-4`) для URL `/v1/chat/completions`. Дополнительная проверка с `ZAI_BATCH_MODEL=glm-4` подтвердила: то же сообщение `модель glm-4 и url /v1/chat/completions 不匹配`. Лог: `/tmp/eval_batch_glm4.log`.
+
+Это означает, что batch chat-completions через текущий zai-sdk недоступен в принципе на данном deployment — независимо от модели. Возможные обходы (вне scope):
+
+1. PR в `zai-org/z-ai-sdk-python`: расширить Literal `endpoint` до `'/paas/v4/chat/completions'` или сделать его свободной строкой.
+2. Локальный hack `client._post('/batches', body={'endpoint': '/paas/v4/chat/completions', ...})` минуя `batches.create()` Literal-валидацию.
+3. Дождаться обновления Z.ai deployment, где `/v1/chat/completions` будет реальным алиасом для chat моделей.
+
+Статус хвоста: код корректен (тесты green, override работает), live verification невозможен server-side. Финальный статус подзадачи: DONE_WITH_CONCERNS.
 
 ---
 
