@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import os
 import re
 import time
 from collections.abc import Awaitable, Callable
@@ -740,7 +741,6 @@ async def extract_statement(
     # summary is available -- used by `bse eval --no-html-fastpath` to
     # exercise the real header_llm / batch endpoint on Ixonia-style
     # bundles.
-    import os
     _disable_html_fastpath = os.environ.get("BSE_DISABLE_HTML_FASTPATH") == "1"
     summary_from_html = (
         None if _disable_html_fastpath else extract_summary_from_html(span)

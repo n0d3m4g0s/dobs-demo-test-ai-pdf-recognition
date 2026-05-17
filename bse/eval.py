@@ -21,6 +21,10 @@ def _html_fastpath_env(disabled: bool):
     here rather than re-threading the flag through every closure. The
     finally clause guarantees it's popped even on exception, so test
     runs and back-to-back CLI invocations don't see leaked state.
+
+    Assumes a single eval invocation per process. Concurrent calls (e.g.
+    asyncio.gather of two run_eval_via_batch's with different values)
+    would race on the env var; we don't support that today.
     """
     if not disabled:
         yield
