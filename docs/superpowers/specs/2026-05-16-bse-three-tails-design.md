@@ -311,6 +311,36 @@ Live verification (manual, не CI):
   - финальный report с метриками (ожидаемо ниже 0.9/1.0/0.9, зафиксировать)
 - Если real batch run проваливается на стороне Z.ai (failed/expired/timeout): фиксирую в этом документе как known issue, код не откатываю.
 
+### Live batch verification (2026-05-17, data: Ixonia)
+
+`bse eval data/ixonia_etalon.yaml --batch --no-html-fastpath`:
+
+- header_jobs=10
+- batch_id=(не получен, submit упал до создания batch)
+- terminal_status=submit_failed (HTTP 400 на /files create)
+- batch wall-clock: ~1s (мгновенный отказ Z.ai)
+- aggregate: n/a (eval упал, отчёт не сгенерирован)
+- baseline (with HTML fast-path enabled): 0.9 / 1.0 / 0.9
+- log: /tmp/eval_batch_nofastpath.log
+
+### Known issue: Z.ai batch endpoint отвергает glm-4.6
+
+Z.ai отвечает 400 на `POST /api/paas/v4/files` (purpose=batch) с телом:
+
+```
+{"error":{"code":"1210","message":"模型名称错误: glm-4.6, 目前支持的модели: glm-5.1, glm-5-turbo, glm-4, glm-4-0520, glm-4-plus, glm-4-long, glm-4-plus-0111, glm-4-air, glm-4-air-0111, glm-4-air-250414, glm-4-flash, glm-4-flashx-250414, glm-3-turbo, glm-4v, glm-4v-plus, glm-5v-turbo, glm-4v-plus-0111, cogview-3, cogview-3-plus, cogview-4-250304, embedding-2, embedding-3, cogvideox, cogvideox-2"}}
+```
+
+Сервер валидирует `body.model` уже на upload и `glm-4.6` отсутствует в whitelist для batch (хотя на синхронном chat.completions работает). На стороне нашего кода это правильный путь:
+
+- `header_jobs=10` посчитан, jobs собраны;
+- `submit_and_wait` -> `submit_batch` -> `client.files.create(purpose="batch")` -> сразу 400;
+- traceback корректно пробрасывается, eval завершается с exit=1.
+
+Из контрольного списка отработан только `header_jobs=N` (=10). Остальные пункты (`batch.submit batch_id=...`, `batch.poll`, `batch.fetch`, агрегаты) недостижимы без серверной поддержки glm-4.6 в batch API.
+
+Это не баг `--no-html-fastpath` и не баг батч-обёртки; это ограничение текущего deployment Z.ai (видимо, batch lag за основной model registry). Фикс не входит в scope трёх хвостов; вариант обхода (если потребуется): сделать модель батчей конфигурируемой через env (`ZAI_BATCH_MODEL`) и временно использовать одну из поддерживаемых (`glm-4-plus` либо `glm-4-air`). Отдельная задача.
+
 ---
 
 ## Open questions
