@@ -254,6 +254,12 @@ async def run_eval_via_batch(
     """Same metrics as `run_eval` but routes header LLM calls through the
     Z.ai batch endpoint instead of live async polling.
 
+    KNOWN ISSUE (2026-05-17): currently unreachable from CLI. `bse eval
+    --batch` falls back to `run_eval` with a warning because Z.ai
+    server-side rejects chat models on the SDK-required URL. See module
+    `bse.batch` docstring for details. Code stays so the fix is one line
+    in `bse/cli.py` when upstream ships a workaround.
+
     Useful for evaluating large bundles when the batch discount and
     relaxed rate limits matter more than wall-time latency. Falls back to
     the live path for spans whose deterministic HTML summary already

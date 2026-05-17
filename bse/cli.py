@@ -45,6 +45,11 @@ def main(argv: list[str] | None = None) -> int:
     if ns.cmd == "eval":
         kw = {"disable_html_fastpath": ns.no_html_fastpath}
         if ns.batch:
+            # KNOWN ISSUE: bse.batch and bse.eval.run_eval_via_batch are
+            # in tree and unit-tested, but Z.ai server-side rejects every
+            # chat model on /v1/chat/completions (the only URL zai-sdk
+            # 0.2.2 allows). Flip the branch back when upstream ships a
+            # fix; details in bse/batch.py docstring + spec Commit 2b.
             print(
                 "warning: --batch is currently a no-op (Z.ai batch endpoint "
                 "rejects all chat models on the SDK-required URL); falling "

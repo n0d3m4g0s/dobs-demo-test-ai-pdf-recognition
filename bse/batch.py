@@ -5,6 +5,16 @@ Z.ai exposes an OpenAI-style batch API (`client.batches.create` against
 a discount but has a multi-hour SLA, so it's useful for offline eval runs
 on a bundle of PDFs but not for interactive `bse extract`.
 
+KNOWN ISSUE (2026-05-17): this whole module is currently unreachable from
+the CLI. `bse eval --batch` no-ops with a warning and falls back to the
+live path because Z.ai server-side rejects every chat model (glm-4.6,
+glm-4-plus, glm-4) on `/v1/chat/completions` (the only URL zai-sdk 0.2.2
+allows in `batches.create()` Literal). Real chat endpoint is
+`/paas/v4/chat/completions`. Code stays in tree so the fix is one line in
+bse/cli.py when either upstream ships a workaround. Details and possible
+unblocks: docs/superpowers/specs/2026-05-16-bse-three-tails-design.md
+section "Commit 2b".
+
 Public surface:
 
     BatchJob -- one chat-completion job tagged with a custom_id.
