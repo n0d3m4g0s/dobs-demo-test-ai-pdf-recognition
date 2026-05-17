@@ -126,23 +126,28 @@ def test_window_llm_uses_window_timeout():
     LLM_CALL_TIMEOUT_S) to structured_complete.
 
     window_llm is a closure inside make_live_agent and cannot be extracted
-    in isolation without mocking the whole Z.ai client + wrapper. A source-
-    level assertion is a pragmatic compromise that still tests the actual
-    contract: WINDOW_TIMEOUT_S is wired into the window_llm call site.
+    in isolation. We isolate the window_llm function body via source
+    introspection and assert on that slice -- this catches the realistic
+    regression of wiring timeout_s into the wrong closure (e.g. header_llm).
     """
     import inspect
+    import re
 
     import bse.orchestrator as orch_mod
 
-    src = inspect.getsource(orch_mod)
-    assert "WINDOW_TIMEOUT_S" in src, \
-        "orchestrator must import/use WINDOW_TIMEOUT_S"
-    assert (
-        "timeout_s=WINDOW_TIMEOUT_S" in src
-        or "timeout_s=llm_mod.WINDOW_TIMEOUT_S" in src
-    ), "window_llm must pass timeout_s=WINDOW_TIMEOUT_S to structured_complete"
+    factory_src = inspect.getsource(orch_mod.make_live_agent)
+    assert "WINDOW_TIMEOUT_S" in factory_src, \
+        "make_live_agent must reference WINDOW_TIMEOUT_S"
 
-    # Sanity: window_llm closure still exists (guards against accidental rename).
-    src_factory = inspect.getsource(orch_mod.make_live_agent)
-    assert "window_llm" in src_factory, \
-        "make_live_agent must define window_llm"
+    # Slice out just the window_llm closure body. It runs from `async def
+    # window_llm` up to the next `async def` (or end of factory). Match
+    # only the window_llm chunk to guard against the kwarg being wired
+    # into a sibling closure instead.
+    match = re.search(
+        r"async def window_llm\b.*?(?=\n    async def |\Z)",
+        factory_src, flags=re.DOTALL,
+    )
+    assert match is not None, "could not locate window_llm closure"
+    window_src = match.group(0)
+    assert "timeout_s=WINDOW_TIMEOUT_S" in window_src, \
+        "window_llm must pass timeout_s=WINDOW_TIMEOUT_S to structured_complete"
