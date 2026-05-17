@@ -136,13 +136,17 @@ class StatementExtractionAgent:
         max_par = int(os.environ.get("BSE_STATEMENT_CONCURRENCY", "2"))
         sem = asyncio.Semaphore(max_par)
 
-        _statement_timeout_s = float(os.environ.get("BSE_STATEMENT_TIMEOUT_S", "600"))
-
+        # extract_statement is self-bounded: per-call timeouts
+        # (LLM_CALL_TIMEOUT_S, WINDOW_TIMEOUT_S), max_retries=2, and an
+        # internal catch-all that returns a partial Statement.unvalidated on
+        # unexpected errors. No need for an additional asyncio.wait_for
+        # wrapper here -- it would only convert an in-progress extraction
+        # into a sentinel that throws away the honest summary already
+        # gathered (see sid=2 regression, May 2026). Outer BSE_EXTRACT_TIMEOUT_S
+        # still guards the whole bundle.
         async def _run_one(span):
             async with sem:
-                return await asyncio.wait_for(
-                    self.extract_fn(span), timeout=_statement_timeout_s,
-                )
+                return await self.extract_fn(span)
 
         raw_results = await asyncio.gather(
             *(_run_one(s) for s in spans), return_exceptions=True,

@@ -539,3 +539,81 @@ def test_extract_transactions_from_html_skips_recovery_when_ambiguous():
     broken = [t for t in txs if t.description == "BROKEN"]
     if broken:
         assert broken[0].deposit is None and broken[0].withdrawal is None
+
+
+@pytest.mark.asyncio
+async def test_extract_statement_preserves_partial_on_unexpected_retry_exception():
+    """Если retry loop бросает неожиданное исключение (тип НЕ в narrow except),
+    extract_statement должен вернуть Statement.unvalidated с уже собранным
+    summary и txs из HTML fast-path, а не пробросить наружу. Иначе orchestrator
+    sentinel перезаписал бы partial result нулями.
+
+    Регрессия от mai 2026: один live run sid=2 потерял summary=509121.59 ->
+    summary=0 потому что timeout/unexpected exception в retry loop пробрасывался
+    наружу и хватался orchestrator-sentinel'ом.
+    """
+    from bse.extract_engine import extract_statement
+
+    summary_html = (
+        '<table>'
+        '<tr><td>Beginning Balance</td><td></td><td>1000.00</td></tr>'
+        '<tr><td>Deposits and Credits (2)</td><td></td><td>500.00</td></tr>'
+        '<tr><td>Withdrawals and Debits (1)</td><td></td><td>200.00</td></tr>'
+        '<tr><td>Ending Balance</td><td></td><td>1299.00</td></tr>'
+        '</table>'
+    )
+    tx_html = (
+        '<table>'
+        '<tr><th>Date</th><th>Description</th><th>Deposits</th><th>Withdrawals</th><th>Balance</th></tr>'
+        '<tr><td>Apr 01</td><td>DEPOSIT 1</td><td>300.00</td><td></td><td>1300.00</td></tr>'
+        '<tr><td>Apr 02</td><td>WD 1</td><td></td><td>200.00</td><td>1100.00</td></tr>'
+        '<tr><td>Apr 03</td><td>DEPOSIT 2</td><td>200.00</td><td></td><td>1299.00</td></tr>'
+        '</table>'
+    )
+    page = Page(
+        number=1,
+        text=summary_html + "\n" + tx_html,
+        words=[],
+        source="ocr",
+        confidence=0.9,
+    )
+    span = StatementSpan(
+        pages=[page],
+        account_last4="0001",
+        period_start=date(2025, 4, 1),
+        period_end=date(2025, 4, 30),
+        bank_name="TestBank",
+    )
+
+    async def vision_repair_raises_unexpected(span, txs, opening):
+        # RuntimeError -- НЕ в narrow except tuple на extract_engine.py:865.
+        # Реальные production trigger'ы: asyncio.TimeoutError (Py 3.11+
+        # является TimeoutError), необработанные баги в vision callback.
+        raise RuntimeError("unexpected vision repair failure")
+
+    async def window_raises_unexpected(_prompt):
+        raise RuntimeError("unexpected SLIDE failure")
+
+    async def header_unused(_prompt):
+        raise AssertionError("header_llm should not be called when HTML summary present")
+
+    stmt = await extract_statement(
+        span,
+        bank_config=None,
+        header_llm=header_unused,
+        window_llm=window_raises_unexpected,
+        vision_repair_fn=vision_repair_raises_unexpected,
+    )
+
+    # Critical: honest summary preserved (NOT zeroed by sentinel)
+    assert stmt.summary.beginning_balance == Decimal("1000.00")
+    assert stmt.summary.ending_balance == Decimal("1299.00")
+    assert stmt.summary.deposits_total == Decimal("500.00")
+    assert stmt.summary.deposits_count == 2
+    # Transactions preserved
+    assert len(stmt.transactions) == 3
+    # Reconciliation flags the failure
+    assert stmt.reconciliation.ok is False
+    # Account fields propagated from span
+    assert stmt.account.account_last4 == "0001"
+    assert stmt.account.bank == "TestBank"

@@ -179,41 +179,6 @@ async def test_bundle_survives_one_failing_statement(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_per_statement_timeout_becomes_sentinel(tmp_path, monkeypatch):
-    """Если extract_fn висит дольше BSE_STATEMENT_TIMEOUT_S — sentinel."""
-    import asyncio as _asyncio
-    from unittest.mock import patch
-
-    import bse.orchestrator as orch
-
-    monkeypatch.setenv("BSE_STATEMENT_TIMEOUT_S", "0.1")  # 100ms
-
-    fake_doc = Document(
-        pages=[Page(number=1, text="x", words=[], source="text_layer", confidence=1.0)],
-        md5="deadbeef",
-    )
-    span = StatementSpan(pages=fake_doc.pages, account_last4="0001")
-
-    async def slow_extract(span):
-        await _asyncio.sleep(5.0)  # дольше timeout
-        raise AssertionError("should have been cancelled")
-
-    async def fake_segment(doc, llm_fallback=None):
-        return [span]
-
-    with patch.object(orch, "ingest_document", lambda *a, **k: fake_doc), \
-         patch.object(orch, "segment_bundle", fake_segment), \
-         patch.object(orch, "load_bank_configs", lambda d: []):
-        agent = StatementExtractionAgent(extract_fn=slow_extract)
-        result = await agent.run(tmp_path / "fake.pdf")
-
-    assert len(result.statements) == 1
-    s = result.statements[0]
-    assert s.reconciliation.ok is False
-    assert "TimeoutError" in (s.reconciliation.reason or "")
-
-
-@pytest.mark.asyncio
 async def test_cancellederror_propagates_does_not_become_sentinel(tmp_path):
     """Если parent отменяет agent.run() - CancelledError должен пробрасываться,
     а не превращаться в sentinel "extraction failed: CancelledError"."""
