@@ -149,7 +149,11 @@ class StatementExtractionAgent:
         )
         statements: list[Statement] = []
         for span, result in zip(spans, raw_results):
-            if isinstance(result, BaseException):
+            if isinstance(result, asyncio.CancelledError):
+                # Honor parent cancellation: re-raise instead of turning a SIGINT /
+                # web abort into a misleading "extraction failed" sentinel.
+                raise result
+            if isinstance(result, Exception):
                 logger.error(
                     "statement_extraction_failed span=%s..%s last4=%s err=%s: %s",
                     span.period_start, span.period_end, span.account_last4,

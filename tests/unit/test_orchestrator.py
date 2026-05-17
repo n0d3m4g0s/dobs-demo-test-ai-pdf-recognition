@@ -213,6 +213,35 @@ async def test_per_statement_timeout_becomes_sentinel(tmp_path, monkeypatch):
     assert "TimeoutError" in (s.reconciliation.reason or "")
 
 
+@pytest.mark.asyncio
+async def test_cancellederror_propagates_does_not_become_sentinel(tmp_path):
+    """Если parent отменяет agent.run() - CancelledError должен пробрасываться,
+    а не превращаться в sentinel "extraction failed: CancelledError"."""
+    import asyncio as _asyncio
+    from unittest.mock import patch
+
+    import bse.orchestrator as orch
+
+    fake_doc = Document(
+        pages=[Page(number=1, text="x", words=[], source="text_layer", confidence=1.0)],
+        md5="deadbeef",
+    )
+    span = StatementSpan(pages=fake_doc.pages, account_last4="0001")
+
+    async def cancelled_extract(span):
+        raise _asyncio.CancelledError()
+
+    async def fake_segment(doc, llm_fallback=None):
+        return [span]
+
+    with patch.object(orch, "ingest_document", lambda *a, **k: fake_doc), \
+         patch.object(orch, "segment_bundle", fake_segment), \
+         patch.object(orch, "load_bank_configs", lambda d: []):
+        agent = StatementExtractionAgent(extract_fn=cancelled_extract)
+        with pytest.raises(_asyncio.CancelledError):
+            await agent.run(tmp_path / "fake.pdf")
+
+
 def test_window_llm_uses_window_timeout():
     """orchestrator.window_llm must pass WINDOW_TIMEOUT_S (not the default
     LLM_CALL_TIMEOUT_S) to structured_complete.
