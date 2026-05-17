@@ -252,3 +252,82 @@ def test_window_timeout_override(monkeypatch):
     import bse.llm
     importlib.reload(bse.llm)
     assert bse.llm.WINDOW_TIMEOUT_S == 30.0
+
+
+@pytest.mark.asyncio
+async def test_structured_complete_retries_on_5xx_then_succeeds(monkeypatch):
+    """5xx errors should retry up to BSE_ZAI_5XX_RETRIES times with exp backoff."""
+    from unittest.mock import AsyncMock
+    from zai.core._errors import APIInternalError
+    import httpx
+    from bse.llm import structured_complete, ZaiAsyncWrapper
+
+    class _Resp(BaseModel):
+        x: int
+
+    # Build a mock wrapper.complete that fails twice then succeeds.
+    call_count = {"n": 0}
+
+    async def fake_complete(**kwargs):
+        call_count["n"] += 1
+        if call_count["n"] <= 2:
+            req = httpx.Request("POST", "https://api.z.ai/test")
+            raise APIInternalError(
+                "Error code: 500", response=httpx.Response(500, request=req),
+            )
+        # Third call succeeds
+        from types import SimpleNamespace
+        msg = SimpleNamespace(content='{"x": 42}')
+        choice = SimpleNamespace(message=msg)
+        usage = SimpleNamespace(prompt_tokens=10, completion_tokens=5)
+        return SimpleNamespace(choices=[choice], usage=usage)
+
+    wrapper = ZaiAsyncWrapper(client=None)  # client unused; wrapper.complete is patched
+    monkeypatch.setattr(wrapper, "complete", fake_complete)
+
+    # Make sleep no-op so the test runs fast
+    async def fake_sleep(_s): pass
+    monkeypatch.setattr("bse.llm.asyncio.sleep", fake_sleep)
+
+    obj, usage = await structured_complete(
+        wrapper, response_model=_Resp,
+        messages=[{"role": "user", "content": "test"}],
+        model="glm-4.6",
+    )
+    assert obj.x == 42
+    assert call_count["n"] == 3  # 2 failures + 1 success
+
+
+@pytest.mark.asyncio
+async def test_structured_complete_5xx_exhausts_after_5_retries(monkeypatch):
+    """After _ZAI_5XX_RETRIES + 1 attempts, propagate the last error."""
+    from zai.core._errors import APIInternalError
+    import httpx
+    from bse.llm import structured_complete, ZaiAsyncWrapper
+
+    class _Resp(BaseModel):
+        x: int
+
+    call_count = {"n": 0}
+
+    async def always_fails(**kwargs):
+        call_count["n"] += 1
+        req = httpx.Request("POST", "https://api.z.ai/test")
+        raise APIInternalError(
+            "Error code: 500", response=httpx.Response(500, request=req),
+        )
+
+    wrapper = ZaiAsyncWrapper(client=None)
+    monkeypatch.setattr(wrapper, "complete", always_fails)
+
+    async def fake_sleep(_s): pass
+    monkeypatch.setattr("bse.llm.asyncio.sleep", fake_sleep)
+
+    with pytest.raises(APIInternalError):
+        await structured_complete(
+            wrapper, response_model=_Resp,
+            messages=[{"role": "user", "content": "test"}],
+            model="glm-4.6",
+        )
+    # 5 retries means 1 initial + 5 retries = 6 total attempts
+    assert call_count["n"] == 6

@@ -26,6 +26,7 @@ from dotenv import load_dotenv
 from pydantic import BaseModel, ValidationError
 from zai import ZaiClient
 from zai.core._errors import (
+    APIInternalError,
     APIReachLimitError,
     APIServerFlowExceedError,
     APITimeoutError,
@@ -64,6 +65,11 @@ _TEXT_CONCURRENCY = int(
     or os.environ.get("BSE_LLM_MAX_CONCURRENCY", "3")
 )
 _VISION_CONCURRENCY = int(os.environ.get("BSE_VISION_MAX_CONCURRENCY", "10"))
+
+# 5xx / network errors from Z.ai are transient; exponential-backoff retry
+# them before giving up. Distinct from rate-limit retries (different cause,
+# different backoff) and validation retries (different recovery -- re-prompt).
+_ZAI_5XX_RETRIES = int(os.environ.get("BSE_ZAI_5XX_RETRIES", "5"))
 
 _text_semaphore: asyncio.Semaphore | None = None
 _vision_semaphore: asyncio.Semaphore | None = None
@@ -307,6 +313,7 @@ async def structured_complete(
     last_validation_error: ValidationError | None = None
     attempt = 0
     rate_limit_attempt = 0
+    server_error_attempt = 0
     while attempt <= max_retries:
         try:
             async with sem:
@@ -334,6 +341,23 @@ async def structured_complete(
                 model, schema_name, elapsed,
             )
             raise
+        except (APIInternalError, APITimeoutError) as e:
+            server_error_attempt += 1
+            if server_error_attempt > _ZAI_5XX_RETRIES:
+                logger.error(
+                    "structured_complete.5xx_exhausted model=%s schema=%s "
+                    "attempts=%d err=%s",
+                    model, schema_name, server_error_attempt, type(e).__name__,
+                )
+                raise
+            backoff = min(2.0 ** (server_error_attempt - 1), 16.0)  # 1, 2, 4, 8, 16
+            logger.warning(
+                "structured_complete.5xx_retry model=%s schema=%s attempt=%d "
+                "backoff=%.1fs err=%s",
+                model, schema_name, server_error_attempt, backoff, type(e).__name__,
+            )
+            await asyncio.sleep(backoff)
+            continue
         except Exception as e:
             elapsed = time.monotonic() - started
             logger.error(
