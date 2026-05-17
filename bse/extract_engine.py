@@ -44,6 +44,17 @@ from bse.schemas import (
 
 logger = logging.getLogger(__name__)
 
+# DPI at which GLM-OCR receives PDF pages. Mirrored from
+# render_page_png() in bse.llm. Used to convert GLM-OCR pixel-coordinates
+# (in the rendered PNG's frame) back to PDF points so Streamlit's
+# pdf_viewer can lay annotation rectangles over the original PDF.
+_OCR_RENDER_DPI = 200
+
+
+def _px_to_pt(px: float) -> float:
+    """Convert a length in rendered-PNG pixels to PDF points."""
+    return float(px) * 72.0 / _OCR_RENDER_DPI
+
 
 @dataclass
 class HeaderResult:
@@ -550,25 +561,72 @@ def extract_transactions_from_html(
     """Try to extract transactions deterministically from OCR-emitted HTML
     tables in the span. Returns None when no parseable table is found, so
     the caller can fall back to the SLIDE LLM path.
+
+    Source bbox attachment: when a table comes from a GLM-OCR region (its
+    bbox is in the page.words list as a single WordBBox covering the whole
+    table), every Transaction parsed from that table gets the table's
+    region bbox as its source_bbox — split per-row by uniform row height.
+    Coordinates are converted from rendered-PNG pixels to PDF points using
+    the OCR render DPI (see `_OCR_RENDER_DPI`). This makes Streamlit's
+    pdf_viewer annotations land roughly on the right rows for OCR'ed
+    statements.
     """
-    span_text = "\n".join(p.text for p in span.pages)
-    tables = _find_html_tables(span_text)
-    if not tables:
-        return None
     year_hint = span.period_start.year if span.period_start else None
     found_any = False
     txs: list[Transaction] = []
     seen: set[str] = set()
-    for table_html in tables:
-        if not _is_transactions_table(table_html):
-            continue
-        found_any = True
-        for t in _parse_transactions_table(table_html, year_hint):
-            sig = _txn_signature(t)
-            if sig in seen:
+    # We need page-level slicing now to keep per-table bbox provenance.
+    for page in span.pages:
+        page_tables = _find_html_tables(page.text)
+        # Try to associate each HTML <table> with the WordBBox region whose
+        # text contains its opening tag. GLM-OCR emits one region per
+        # <table>; PyMuPDF text-layer pages have no such region so the
+        # mapping is allowed to be empty (bbox stays None for those txs).
+        table_regions: list = []
+        for region in page.words:
+            if region.text and region.text.lstrip().startswith("<table"):
+                table_regions.append(region)
+        # Naive pairing: take regions in order. _find_html_tables returns
+        # tables in source order too, so positional zip is good enough for
+        # the typical "1 transactions table per page" layout. When mismatch
+        # happens (e.g. 2 tables in source vs 1 region or vice versa), txs
+        # without a paired region just get source_bbox=None.
+        paired = list(zip(page_tables, table_regions))
+        for table_html, region in paired:
+            if not _is_transactions_table(table_html):
                 continue
-            seen.add(sig)
-            txs.append(t)
+            found_any = True
+            parsed = _parse_transactions_table(table_html, year_hint)
+            n = len(parsed)
+            if n == 0:
+                continue
+            row_h = region.h / n if n > 0 else region.h
+            for i, t in enumerate(parsed):
+                sig = _txn_signature(t)
+                if sig in seen:
+                    continue
+                seen.add(sig)
+                bbox = BBox(
+                    page=region.page,
+                    x=_px_to_pt(region.x),
+                    y=_px_to_pt(region.y + i * row_h),
+                    w=_px_to_pt(region.w),
+                    h=_px_to_pt(row_h),
+                )
+                txs.append(t.model_copy(update={"source_bbox": bbox}))
+        # Handle tables that had no region (PyMuPDF text-layer pages or
+        # region count mismatch): parse them without bbox.
+        if len(paired) < len(page_tables):
+            for table_html in page_tables[len(paired):]:
+                if not _is_transactions_table(table_html):
+                    continue
+                found_any = True
+                for t in _parse_transactions_table(table_html, year_hint):
+                    sig = _txn_signature(t)
+                    if sig in seen:
+                        continue
+                    seen.add(sig)
+                    txs.append(t)
     if not found_any:
         return None
     # Stable-sort by date only. Within a date we preserve OCR's reading
@@ -576,7 +634,7 @@ def extract_transactions_from_html(
     # running_balance breaks ties wrong: balances fall during a stretch of
     # withdrawals, so ascending-balance order is reverse chronological.
     txs.sort(key=lambda t: t.date)
-    logger.info("extract_transactions_from_html: %d transactions across %d table(s)", len(txs), len(tables))
+    logger.info("extract_transactions_from_html: %d transactions", len(txs))
     return txs
 
 

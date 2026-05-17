@@ -417,6 +417,72 @@ def test_extract_transactions_from_html_recovers_two_consecutive_broken_rows():
     assert (Decimal("527271.88") - total_wd) == Decimal("457268.35")
 
 
+def test_extract_transactions_from_html_attaches_bbox_when_region_present():
+    """When the page came from GLM-OCR, its <table> region is in page.words.
+    Every parsed Transaction should carry a source_bbox derived from the
+    region (converted to PDF points) and split per-row by uniform height.
+    """
+    from bse.extract_engine import extract_transactions_from_html
+
+    table_html = (
+        '<table><tr><th>Date</th><th>Description</th>'
+        '<th>Deposits</th><th>Withdrawals</th><th>Balance</th></tr>'
+        '<tr><td>Apr 01</td><td>PAY</td><td>100.00</td><td></td><td>600.00</td></tr>'
+        '<tr><td>Apr 02</td><td>FEE</td><td></td><td>40.00</td><td>560.00</td></tr>'
+        "</table>"
+    )
+    # GLM-OCR layout: one WordBBox per region. Coordinates in PNG pixels at
+    # 200 DPI. Table region: 200..1400 px wide, 300..500 px tall (200 px tall).
+    region = WordBBox(text=table_html, page=3, x=200, y=300, w=1200, h=200)
+    page = Page(
+        number=3, text=table_html, words=[region],
+        source="ocr", confidence=0.85,
+    )
+    span = StatementSpan(pages=[page],
+                         period_start=date(2025, 4, 1), period_end=date(2025, 4, 30))
+    txs = extract_transactions_from_html(span)
+
+    assert txs is not None and len(txs) == 2
+    # Both rows should have a bbox now.
+    assert all(t.source_bbox is not None for t in txs)
+    # Page propagated.
+    assert {t.source_bbox.page for t in txs} == {3}
+    # X / W converted to PDF points: 200 px * 72 / 200 = 72 pt; 1200 -> 432 pt.
+    for t in txs:
+        assert abs(t.source_bbox.x - 72.0) < 0.01
+        assert abs(t.source_bbox.w - 432.0) < 0.01
+    # Row height: total 200 px / 2 rows = 100 px = 36 pt. Rows stack
+    # at y0=300/0 (108 pt) and y1=400 px (144 pt).
+    sorted_txs = sorted(txs, key=lambda t: t.date)
+    assert abs(sorted_txs[0].source_bbox.y - 108.0) < 0.01
+    assert abs(sorted_txs[1].source_bbox.y - 144.0) < 0.01
+    assert all(abs(t.source_bbox.h - 36.0) < 0.01 for t in txs)
+
+
+def test_extract_transactions_from_html_leaves_bbox_none_when_no_region():
+    """PyMuPDF text-layer pages have no per-region words — every WordBBox
+    is a single token, none of them carry the <table> wrapper. The parser
+    must still extract transactions, just without bbox attachment."""
+    from bse.extract_engine import extract_transactions_from_html
+
+    table_html = (
+        '<table><tr><th>Date</th><th>Description</th>'
+        '<th>Deposits</th><th>Withdrawals</th><th>Balance</th></tr>'
+        '<tr><td>Apr 01</td><td>PAY</td><td>100.00</td><td></td><td>600.00</td></tr>'
+        "</table>"
+    )
+    page = Page(
+        number=1, text=table_html, words=[],
+        source="text_layer", confidence=1.0,
+    )
+    span = StatementSpan(pages=[page],
+                         period_start=date(2025, 4, 1), period_end=date(2025, 4, 30))
+    txs = extract_transactions_from_html(span)
+
+    assert txs is not None and len(txs) == 1
+    assert txs[0].source_bbox is None
+
+
 def test_extract_summary_from_html_parses_balance_summary_table():
     """The Balance Summary block in OCR HTML carries every summary field
     we need: beginning / ending balance and deposit / withdrawal totals
