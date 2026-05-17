@@ -44,13 +44,14 @@ python -m bse eval <etalon.yaml>
 
 ### Опциональные флаги eval
 
-- `--batch`: маршрутизирует header LLM-вызовы через Z.ai batch
-  endpoint (JSONL upload, до 24 ч SLA, дешевле для крупных bundle'ов).
-  См. known issue ниже про несовместимость текущего deployment.
+- `--batch`: **currently a no-op** (Z.ai batch endpoint server-side
+  broken для chat models; см. known issue ниже). Флаг принимается,
+  выводит warning на stderr и продолжает live-путём. Сохранён в CLI,
+  чтобы починка на стороне Z.ai/SDK не требовала изменений вызывающих
+  скриптов.
 - `--no-html-fastpath`: отключает HTML Balance Summary fast-path,
-  принудительно гоняя `header_llm` через LLM. Совместим с `--batch`.
-  Метрики ожидаемо ниже baseline, флаг нужен для verification полного
-  LLM-пути.
+  принудительно гоняя `header_llm` через LLM. Метрики ожидаемо ниже
+  baseline, флаг нужен для verification полного LLM-пути.
 
 ## Тесты
 

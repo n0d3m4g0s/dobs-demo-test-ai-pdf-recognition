@@ -20,7 +20,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     ev.add_argument(
         "--batch", action="store_true",
         help="Route header LLM calls through the Z.ai batch endpoint. "
-             "Slower wall-clock (24h SLA) but cheaper for large bundles.",
+             "Slower wall-clock (24h SLA) but cheaper for large bundles. "
+             "Currently a no-op: Z.ai batch endpoint rejects all chat "
+             "models on the SDK-required URL; falls back to the live "
+             "path with a warning. See README known issues.",
     )
     ev.add_argument(
         "--no-html-fastpath", action="store_true",
@@ -42,12 +45,14 @@ def main(argv: list[str] | None = None) -> int:
     if ns.cmd == "eval":
         kw = {"disable_html_fastpath": ns.no_html_fastpath}
         if ns.batch:
-            import asyncio
-            from bse.eval import run_eval_via_batch
-            report = asyncio.run(run_eval_via_batch(Path(ns.etalon), **kw))
-        else:
-            from bse.eval import run_eval
-            report = run_eval(Path(ns.etalon), **kw)
+            print(
+                "warning: --batch is currently a no-op (Z.ai batch endpoint "
+                "rejects all chat models on the SDK-required URL); falling "
+                "back to the live path. See README known issues.",
+                file=sys.stderr,
+            )
+        from bse.eval import run_eval
+        report = run_eval(Path(ns.etalon), **kw)
         print(json.dumps(report, indent=2, default=str))
         return 0
     return 1
