@@ -80,13 +80,13 @@ class StatementExtractionAgent:
         # txt_path: reserved for the optional external OCR text from the assignment.
         # Currently ingest_document re-runs PyMuPDF; wiring txt_path through is
         # deferred to a future iteration since the cascade handles OCR internally.
-        _ = txt_path
         started = time.monotonic()
         doc = ingest_document(
             pdf_path,
             ocr_fn=self.ocr_fn,
             vision_fn=self.vision_fn,
             cache_dir=self.cache_dir,
+            txt_path=txt_path,
         )
         trace = _make_trace_logger(self.runs_dir, doc.md5)
         trace.info(

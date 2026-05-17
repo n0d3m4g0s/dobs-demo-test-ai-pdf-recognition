@@ -95,3 +95,61 @@ def test_ingest_uses_cache_on_second_call(text_pdf_path: Path, tmp_path: Path):
     assert doc1.model_dump() == doc2.model_dump()
     # Cache file should exist.
     assert (cache_dir / f"{doc1.md5}.json").exists()
+
+
+def test_ingest_with_txt_path_skips_cascade(text_pdf_path: Path, tmp_path: Path):
+    """txt_path shortcut: PDF is used only for md5 + page count; pages come
+    from the txt dump. ocr_fn / vision_fn must NOT be invoked."""
+    import pytest
+
+    from bse.ingest import ingest_document
+
+    txt = tmp_path / "ocr.txt"
+    txt.write_text(
+        "=== Document Text ===\n"
+        "Beginning Balance as of 04/01/2025 $500.00\n"
+        "Apr 01 PAYMENT 100.00 600.00\n"
+        "Ending Balance as of 04/30/2025 $560.00\n"
+    )
+
+    ocr_calls: list = []
+
+    def fake_ocr(pdf_path: Path, page_number: int):
+        ocr_calls.append(page_number)
+        return ("", [])
+
+    doc = ingest_document(
+        text_pdf_path, ocr_fn=fake_ocr, vision_fn=None, txt_path=txt,
+    )
+    assert ocr_calls == [], "txt_path must bypass the OCR cascade"
+    assert len(doc.pages) >= 1
+    assert doc.pages[0].source == "ocr"
+    assert "PAYMENT" in doc.pages[0].text
+
+    with pytest.raises(FileNotFoundError):
+        ingest_document(text_pdf_path, txt_path=tmp_path / "missing.txt")
+
+
+def test_ingest_with_txt_path_splits_by_page_markers(
+    text_pdf_path: Path, tmp_path: Path,
+):
+    """When the txt contains explicit Page N markers, the parser splits
+    along them so the segmenter sees per-page content."""
+    from bse.ingest import ingest_document
+
+    # text_pdf_path is 2 pages, so Page 1 / Page 2 markers are valid.
+    txt = tmp_path / "ocr.txt"
+    txt.write_text(
+        "=== Document Text ===\n"
+        "Statement Header Page 1\n"
+        "Beginning Balance 500\n"
+        "Apr 01 PAYMENT 100\n"
+        "Account Number 1234 Page 2\n"
+        "Ending Balance 600\n"
+    )
+    doc = ingest_document(text_pdf_path, txt_path=txt)
+    assert len(doc.pages) == 2
+    assert doc.pages[0].number == 1
+    assert "PAYMENT" in doc.pages[0].text
+    assert doc.pages[1].number == 2
+    assert "Ending Balance" in doc.pages[1].text

@@ -8,6 +8,7 @@ import asyncio
 import hashlib
 import logging
 import os
+import re
 from collections.abc import Callable
 from pathlib import Path
 
@@ -94,11 +95,60 @@ def _text_layer_is_good(page: Page) -> bool:
     return len(page.words) >= 30 and reading_order_entropy(page.words) < 0.3
 
 
+def _parse_ocr_txt_pages(txt: str, pdf_page_count: int) -> list[Page]:
+    """Split a pre-OCR'd plain-text dump into Page objects.
+
+    Heuristic: if the text contains explicit per-page markers (lines that
+    look like "... Page N" with N <= pdf_page_count), split on those.
+    Otherwise we fall back to a single combined page so the segmenter can
+    still find anchors — typical for short single-statement PDFs whose
+    OCR exporters don't emit page markers at all.
+
+    Words are empty: per-token coordinates are not available in plain-text
+    OCR dumps. attach_bboxes will simply leave source_bbox=None for txs
+    sourced from these pages — UI surfaces this as "bbox unavailable".
+    """
+    body = txt
+    if "=== Document Text ===" in body:
+        body = body.split("=== Document Text ===", 1)[1]
+    body = body.strip()
+    if not body:
+        return []
+
+    # Try splitting by "Page N" markers
+    page_marker = re.compile(r"(?m)^.*\bPage\s+(\d+)\b.*$")
+    matches = list(page_marker.finditer(body))
+    # Require at least 2 valid markers within the PDF's page range to use
+    # marker-based split; otherwise stick with single-page fallback.
+    valid = [m for m in matches if 1 <= int(m.group(1)) <= pdf_page_count]
+    if len(valid) >= 2:
+        pages: list[Page] = []
+        for i, m in enumerate(valid):
+            page_num = int(m.group(1))
+            start = m.end()
+            end = valid[i + 1].start() if i + 1 < len(valid) else len(body)
+            chunk = body[start:end].strip()
+            if not chunk:
+                continue
+            pages.append(Page(
+                number=page_num, text=chunk, words=[],
+                source="ocr", confidence=0.95,
+            ))
+        if pages:
+            return pages
+    # Single-page fallback
+    return [Page(
+        number=1, text=body, words=[],
+        source="ocr", confidence=0.95,
+    )]
+
+
 def ingest_document(
     pdf_path: Path | str,
     ocr_fn: OCRFn | None = None,
     vision_fn: VisionFn | None = None,
     cache_dir: Path | None = None,
+    txt_path: Path | str | None = None,
 ) -> Document:
     """Run the L1 cascade on a PDF, producing a unified IR.
 
@@ -111,9 +161,34 @@ def ingest_document(
     Results are cached on disk by md5 when ``cache_dir`` is provided.
     Per-page caching also lives in ``cache_dir/pages/<md5>/<page>.json`` so
     a mid-run crash doesn't force re-OCRing pages that already succeeded.
+
+    ``txt_path`` short-circuits the entire cascade: the file's content is
+    parsed into Pages and OCR / vision callbacks are not invoked. Use this
+    when the user already has a high-quality OCR dump (e.g. Azure
+    prebuilt-document) and wants to skip live GLM-OCR. No word-level
+    bboxes are available on this path — Streamlit's PDF annotations and
+    Re-extract row buttons will be inactive for txs from these pages.
     """
     pdf_path = Path(pdf_path)
     md5 = hashlib.md5(pdf_path.read_bytes()).hexdigest()
+
+    # Short-circuit on external OCR text: skip the cascade entirely and
+    # build pages straight from the txt dump.
+    if txt_path is not None:
+        txt_path = Path(txt_path)
+        if not txt_path.exists():
+            raise FileNotFoundError(f"txt_path does not exist: {txt_path}")
+        with pymupdf.open(str(pdf_path)) as pdf:
+            pdf_page_count = len(pdf)
+        pages = _parse_ocr_txt_pages(txt_path.read_text(), pdf_page_count)
+        if not pages:
+            raise ValueError(f"OCR text file is empty: {txt_path}")
+        doc = Document(pages=pages, md5=md5)
+        if cache_dir is not None:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            (cache_dir / f"{md5}.json").write_text(doc.model_dump_json())
+        return doc
+
     cache_file: Path | None = None
     page_cache_dir: Path | None = None
     if cache_dir is not None:
