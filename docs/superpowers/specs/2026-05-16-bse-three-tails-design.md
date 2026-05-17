@@ -11,9 +11,10 @@ Scope: три независимых хвоста, оставшихся посл
 3. Реально дотронуться до Z.ai batch endpoint (submit/poll/fetch), пробросив `--no-html-fastpath` флаг в `bse eval --batch`.
 
 Sequencing коммитов:
-1. **Коммит 1:** Phase 2 (BankConfig autodiscover) -- расследование + фикс.
-2. **Коммит 2:** Phase 3 (`--no-html-fastpath` флаг).
-3. **Коммит 3:** README.md (пишется последним, потому что включает упоминания флагов и env vars, добавленных в коммитах 1 и 2; иначе придётся переписывать).
+1. **Коммит 1 (observation only):** Phase 2 telemetry (зафиксирован в d77606a, гипотеза "не повторилось").
+2. **Коммит 1b:** Фикс `_WindowResponse` timeout, найденный по дороге в Phase 2.1 (отдельный `BSE_WINDOW_TIMEOUT_S`, default 180s).
+3. **Коммит 2:** Phase 3 (`--no-html-fastpath` флаг).
+4. **Коммит 3:** README.md (пишется последним, чтобы знать какие флаги и env vars документировать).
 
 ## Non-goals
 
@@ -180,7 +181,50 @@ chosen_hypothesis=не повторилось (known issue, без кода)
 
 По таблице Phase 2.2 `prompt_chars <= 8000` и `elapsed < 90s` -> "не повторилось". `BankConfigCandidate` отработал штатно за 83.4s и вернул валидный config с правильным bank_name + period_anchors.
 
-Побочное наблюдение (не относится к Phase 2): тот же run потом упёрся в `LLM_CALL_TIMEOUT_S=90.0s` на `structured_complete` со `schema=_WindowResponse` (transactions fallback, `prompt_chars=4212`, elapsed=91.7s, ZaiError "async chat task ... did not complete within 90.0s"). То есть 90s budget оказался тесным не для autodiscover, а для window-extract пути. Фиксируется здесь как заметка; отдельный task на расширение `LLM_CALL_TIMEOUT_S` или вынос window-таймаута не открывается в рамках текущей спеки.
+Побочное наблюдение: тот же run потом упёрся в `LLM_CALL_TIMEOUT_S=90.0s` на `structured_complete` со `schema=_WindowResponse` (transactions fallback, `prompt_chars=4212`, elapsed=91.7s, ZaiError "async chat task ... did not complete within 90.0s"). 90s budget оказался тесным не для autodiscover, а для window-extract пути. См. секцию `## Commit 1b` ниже.
+
+---
+
+## Commit 1b: Window LLM timeout
+
+Фактическая регрессия, найденная в Phase 2.1. `window_llm` (`bse/orchestrator.py:164-170`) ходит через `structured_complete` с дефолтным `LLM_CALL_TIMEOUT_S=90s`, но `_WindowResponse` payload (список Transaction) на типичном окне занимает 90-100s генерации, упирается в таймаут и каждый раз приводит к ZaiError и потере транзакций.
+
+### Fix
+
+**bse/llm.py:**
+```python
+# Window-extract (SLIDE map-reduce over a transaction window) issues
+# structured_complete on _WindowResponse, whose output payload (list of
+# Transaction) is longer to generate than other text calls. Live runs
+# regularly hit the 90s ceiling. Default to 180s; override with
+# BSE_WINDOW_TIMEOUT_S.
+WINDOW_TIMEOUT_S = float(os.environ.get("BSE_WINDOW_TIMEOUT_S", "180"))
+```
+
+**bse/orchestrator.py:**
+```python
+from bse.llm import (..., WINDOW_TIMEOUT_S, ...)
+
+async def window_llm(prompt: str) -> list[Transaction]:
+    w, _ = await structured_complete(
+        wrapper, response_model=_WindowResponse,
+        messages=[{"role": "user", "content": prompt}],
+        model=client.text_model,
+        timeout_s=WINDOW_TIMEOUT_S,
+    )
+    return w.transactions
+```
+
+### Tests
+
+- `test_window_timeout_default`: importlib.reload bse.llm, assert WINDOW_TIMEOUT_S=180.0 default.
+- `test_window_timeout_override`: monkeypatch BSE_WINDOW_TIMEOUT_S=30, assert =30.0.
+- `test_window_llm_uses_window_timeout`: monkeypatch `bse.orchestrator.structured_complete`, дёрнуть `window_llm`, assert `timeout_s=WINDOW_TIMEOUT_S`.
+
+### Verification
+
+- `pytest -q` зелёный.
+- Повторный live repro: `BSE_LOG_LEVEL=INFO python -m bse extract /tmp/ixonia_page0.pdf` — на window_llm видим `timeout_s=180.0`, elapsed <= 180s, terminal SUCCESS (или явный FAIL по другой причине, не таймаут).
 
 ---
 
