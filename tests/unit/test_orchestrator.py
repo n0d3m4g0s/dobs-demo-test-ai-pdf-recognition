@@ -1,3 +1,4 @@
+import json
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
@@ -237,3 +238,25 @@ def test_window_llm_uses_window_timeout():
     window_src = match.group(0)
     assert "timeout_s=WINDOW_TIMEOUT_S" in window_src, \
         "window_llm must pass timeout_s=WINDOW_TIMEOUT_S to structured_complete"
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_emits_trace_events(text_pdf_path: Path, tmp_path: Path):
+    """Pipeline should emit ingest_done / segment_done / extract_done JSONL events.
+
+    The trace file is named after the document md5 so multiple runs over the
+    same input append to the same log (caller's responsibility to rotate).
+    """
+    runs_dir = tmp_path / "runs"
+    agent = StatementExtractionAgent.for_test(per_statement=_stub_extract)
+    agent.runs_dir = runs_dir
+    result = await agent.run(text_pdf_path)
+
+    trace_file = runs_dir / f"{result.document_md5}.jsonl"
+    assert trace_file.exists(), f"trace file not created at {trace_file}"
+    lines = [line for line in trace_file.read_text().splitlines() if line.strip()]
+    events = [json.loads(line) for line in lines]
+    event_names = {e["event"] for e in events}
+    assert {"ingest_done", "segment_done", "extract_done"} <= event_names
+    # md5 is bound to every event so downstream filtering is possible.
+    assert all(e.get("md5") == result.document_md5 for e in events)

@@ -58,6 +58,9 @@ class StatementExtractionAgent:
     llm_autodiscover: Callable | None = None
     ocr_fn: OCRFn | None = None
     vision_fn: VisionFn | None = None
+    # Per-run structured trace. Streamlit "Trace" tab and post-mortem
+    # debugging both read from here. Set to None to disable.
+    runs_dir: Path | None = field(default_factory=lambda: Path(".cache/runs"))
 
     @classmethod
     def for_test(
@@ -85,6 +88,12 @@ class StatementExtractionAgent:
             vision_fn=self.vision_fn,
             cache_dir=self.cache_dir,
         )
+        trace = _make_trace_logger(self.runs_dir, doc.md5)
+        trace.info(
+            "ingest_done", pages=len(doc.pages),
+            sources={src: sum(1 for p in doc.pages if p.source == src)
+                     for src in {p.source for p in doc.pages}},
+        )
         configs = load_bank_configs(self.bank_config_dir)
         bank_cfg: BankConfig | None = None
         if doc.pages:
@@ -94,10 +103,18 @@ class StatementExtractionAgent:
                     doc.pages, llm_call=self.llm_autodiscover,
                     out_dir=self.bank_config_dir / "_autodiscovered",
                 )
+        trace.info(
+            "bank_config_resolved",
+            bank=getattr(bank_cfg, "name", None),
+        )
         # TODO(Phase 8+): thread bank_cfg through to extract_fn so per-statement
         # extraction can use bank-specific prompt hints. Currently the auto-discovered
         # config is loaded for future use but extract_statement is called with bank_config=None.
         spans = await segment_bundle(doc, llm_fallback=self.llm_segmenter)
+        trace.info(
+            "segment_done", spans=len(spans),
+            methods=[s.detection_method for s in spans],
+        )
         if not spans:
             # Fully unreadable input: surface a sentinel "unreadable" statement
             # instead of returning an empty result. Caller can check
@@ -118,6 +135,12 @@ class StatementExtractionAgent:
                     reason="document unreadable",
                 ),
                 confidence=0.0,
+            )
+            trace.warning(
+                "extract_done",
+                statements=1, balanced=0, total_transactions=0,
+                reason="document unreadable",
+                seconds=round(time.monotonic() - started, 2),
             )
             return ExtractionResult(
                 statements=[sentinel],
@@ -163,9 +186,24 @@ class StatementExtractionAgent:
                     span.period_start, span.period_end, span.account_last4,
                     type(result).__name__, str(result)[:200],
                 )
+                trace.error(
+                    "statement_failed",
+                    period_start=span.period_start,
+                    period_end=span.period_end,
+                    last4=span.account_last4,
+                    err=type(result).__name__,
+                    msg=str(result)[:200],
+                )
                 statements.append(_failure_sentinel(span, result))
             else:
                 statements.append(result)
+        trace.info(
+            "extract_done",
+            statements=len(statements),
+            balanced=sum(1 for s in statements if s.reconciliation.ok),
+            total_transactions=sum(len(s.transactions) for s in statements),
+            seconds=round(time.monotonic() - started, 2),
+        )
         return ExtractionResult(
             statements=statements,
             bundle=len(statements) > 1,
@@ -174,6 +212,22 @@ class StatementExtractionAgent:
             total_extraction_seconds=time.monotonic() - started,
             total_cost_usd=0.0,
         )
+
+
+class _NullTrace:
+    """No-op structlog-compatible stand-in used when runs_dir is None."""
+
+    def info(self, *_a, **_k): ...
+    def warning(self, *_a, **_k): ...
+    def error(self, *_a, **_k): ...
+    def debug(self, *_a, **_k): ...
+
+
+def _make_trace_logger(runs_dir: Path | None, md5: str):
+    if runs_dir is None:
+        return _NullTrace()
+    from bse.logging_setup import make_run_logger
+    return make_run_logger(runs_dir, md5)
 
 
 def _failure_sentinel(span: StatementSpan, error: BaseException) -> Statement:
