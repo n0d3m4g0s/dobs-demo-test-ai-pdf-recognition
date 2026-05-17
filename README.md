@@ -66,7 +66,7 @@ python -m bse eval <etalon.yaml>
 | `ZAI_BASE_URL` | `https://api.z.ai/api/paas/v4` | endpoint Z.ai |
 | `ZAI_BATCH_MODEL` | unset | override модели для batch job body (см. known issue) |
 | `BSE_LLM_TIMEOUT_S` | `90` | общий таймаут одного LLM-вызова, секунды |
-| `BSE_WINDOW_TIMEOUT_S` | `180` | таймаут transactions fallback (SLIDE map-reduce) |
+| `BSE_WINDOW_TIMEOUT_S` | `180` | таймаут transactions fallback (SLIDE map-reduce); поднимите, если видите `ZaiError ... did not complete within 180.0s` |
 | `BSE_EXTRACT_TIMEOUT_S` | `1200` | внешний safety-net на весь `extract()` |
 | `BSE_TEXT_MAX_CONCURRENCY` | `3` | concurrent GLM-4.6 calls (alias: `BSE_LLM_MAX_CONCURRENCY`) |
 | `BSE_VISION_MAX_CONCURRENCY` | `10` | concurrent GLM-4.6V calls |

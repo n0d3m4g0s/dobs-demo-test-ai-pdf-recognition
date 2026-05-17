@@ -1079,7 +1079,7 @@ pytest -q
 | `ZAI_API_KEY` | — | required |
 | `ZAI_BASE_URL` | `https://api.z.ai/api/paas/v4` | endpoint |
 | `BSE_LLM_TIMEOUT_S` | `90` | общий таймаут одного LLM-вызова |
-| `BSE_AUTODISCOVER_TIMEOUT_S` | `180` | таймаут для autodiscover банка |
+| `BSE_AUTODISCOVER_TIMEOUT_S` | `180` | таймаут для autodiscover банка (NOT SHIPPED: telemetry chose "не повторилось", see spec Observations) |
 | `BSE_TEXT_MAX_CONCURRENCY` | `3` | concurrent GLM-4.6 calls (alias: `BSE_LLM_MAX_CONCURRENCY`) |
 | `BSE_VISION_MAX_CONCURRENCY` | `10` | concurrent GLM-4.6V calls |
 | `BSE_ZAI_MAX_RETRIES` | `3` | httpx-level retries в `ZaiClient` |
