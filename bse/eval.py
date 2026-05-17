@@ -1,14 +1,35 @@
 """Evaluation harness."""
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
+import os
 from decimal import Decimal
 from pathlib import Path
 
 import yaml
 
 from bse.schemas import Summary
+
+
+@contextlib.contextmanager
+def _html_fastpath_env(disabled: bool):
+    """Toggle BSE_DISABLE_HTML_FASTPATH for the duration of the block.
+
+    The env var is read by extract_engine's fast-path checks; we set it
+    here rather than re-threading the flag through every closure. The
+    finally clause guarantees it's popped even on exception, so test
+    runs and back-to-back CLI invocations don't see leaked state.
+    """
+    if not disabled:
+        yield
+        return
+    os.environ["BSE_DISABLE_HTML_FASTPATH"] = "1"
+    try:
+        yield
+    finally:
+        os.environ.pop("BSE_DISABLE_HTML_FASTPATH", None)
 
 logger = logging.getLogger(__name__)
 
@@ -116,10 +137,7 @@ def _score_one(entry: dict, target: dict | None) -> dict:
 
 
 def run_eval(etalon_path: Path, *, disable_html_fastpath: bool = False) -> dict:
-    import os
-    if disable_html_fastpath:
-        os.environ["BSE_DISABLE_HTML_FASTPATH"] = "1"
-    try:
+    with _html_fastpath_env(disable_html_fastpath):
         rows = yaml.safe_load(etalon_path.read_text())
         by_pdf: dict[str, list[dict]] = {}
         for r in rows:
@@ -152,9 +170,6 @@ def run_eval(etalon_path: Path, *, disable_html_fastpath: bool = False) -> dict:
                 "n_statements": total,
             },
         }
-    finally:
-        if disable_html_fastpath:
-            os.environ.pop("BSE_DISABLE_HTML_FASTPATH", None)
 
 
 # -- Batch path --------------------------------------------------------------
@@ -241,150 +256,142 @@ async def run_eval_via_batch(
     Z.ai batch endpoint on bundles where every span has an HTML summary
     (which would otherwise produce zero header_jobs).
     """
-    import os
-    from bse import extract as live_extract
     from bse.batch import header_span_signature, submit_and_wait
     from bse.ingest import ingest_document
     from bse.llm import LLMClient
     from bse.orchestrator import _HeaderResponse, make_live_agent
     from bse.segment import segment_bundle
 
-    if disable_html_fastpath:
-        os.environ["BSE_DISABLE_HTML_FASTPATH"] = "1"
+    with _html_fastpath_env(disable_html_fastpath):
+        rows = yaml.safe_load(etalon_path.read_text())
+        pdfs = sorted({r["pdf"] for r in rows})
 
-    rows = yaml.safe_load(etalon_path.read_text())
-    pdfs = sorted({r["pdf"] for r in rows})
+        client = LLMClient.from_env()
 
-    client = LLMClient.from_env()
+        # Pre-ingest + segment every PDF so we know which spans need header
+        # batching. ingest_document is sync and cached on disk; segment_bundle
+        # is async-pure (deterministic anchors) when llm_fallback is None.
+        spans_by_pdf: dict[str, list] = {}
+        for pdf in pdfs:
+            doc = ingest_document(Path(pdf), cache_dir=Path(".cache/ir"))
+            spans = await segment_bundle(doc, llm_fallback=None)
+            spans_by_pdf[pdf] = spans
 
-    # Pre-ingest + segment every PDF so we know which spans need header
-    # batching. ingest_document is sync and cached on disk; segment_bundle
-    # is async-pure (deterministic anchors) when llm_fallback is None.
-    spans_by_pdf: dict[str, list] = {}
-    for pdf in pdfs:
-        doc = ingest_document(Path(pdf), cache_dir=Path(".cache/ir"))
-        spans = await segment_bundle(doc, llm_fallback=None)
-        spans_by_pdf[pdf] = spans
+        jobs, sig_by_id = _build_header_jobs(
+            spans_by_pdf, text_model=client.text_model,
+            disable_html_fastpath=disable_html_fastpath,
+        )
+        logger.info(
+            "run_eval_via_batch ingested pdfs=%d spans=%d header_jobs=%d",
+            len(pdfs), sum(len(s) for s in spans_by_pdf.values()), len(jobs),
+        )
 
-    jobs, sig_by_id = _build_header_jobs(
-        spans_by_pdf, text_model=client.text_model,
-        disable_html_fastpath=disable_html_fastpath,
-    )
-    logger.info(
-        "run_eval_via_batch ingested pdfs=%d spans=%d header_jobs=%d",
-        len(pdfs), sum(len(s) for s in spans_by_pdf.values()), len(jobs),
-    )
+        header_cache: dict[str, _HeaderResponse] = {}
+        if jobs:
+            results = submit_and_wait(client.zai(), jobs, completion_window="24h")
+            for custom_id, sig in sig_by_id.items():
+                res = results.get(custom_id)
+                if res is None or res.content is None:
+                    logger.warning(
+                        "run_eval_via_batch missing batch result custom_id=%s sig=%s",
+                        custom_id, sig,
+                    )
+                    continue
+                try:
+                    header_cache[sig] = _HeaderResponse.model_validate_json(res.content)
+                except Exception as ve:
+                    logger.warning(
+                        "run_eval_via_batch invalid batch reply custom_id=%s err=%s",
+                        custom_id, ve,
+                    )
 
-    header_cache: dict[str, _HeaderResponse] = {}
-    if jobs:
-        results = submit_and_wait(client.zai(), jobs, completion_window="24h")
-        for custom_id, sig in sig_by_id.items():
-            res = results.get(custom_id)
-            if res is None or res.content is None:
-                logger.warning(
-                    "run_eval_via_batch missing batch result custom_id=%s sig=%s",
-                    custom_id, sig,
+        # Build a live agent and wrap its header_llm with a cache lookup. If
+        # the cache has a hit, the wrapper short-circuits the live call; on
+        # miss it falls through.
+        agent = make_live_agent(cache_dir=Path(".cache/ir"))
+
+        # Stash the cache on the agent so the per-statement closure can see
+        # it. We can't easily re-thread header_llm; instead we wrap
+        # `extract_fn` to inject a cached header when one matches.
+        from bse.extract_engine import extract_statement
+        from bse.schemas import Statement
+
+        original_extract_fn = agent.extract_fn
+
+        async def cached_extract_fn(span) -> Statement:
+            # Match the span to a cached header by signature; iterate over
+            # all known signatures since the span's pdf isn't on the span
+            # object. Match on (account_last4, period_start).
+            for pdf, spans in spans_by_pdf.items():
+                for s in spans:
+                    if s is span or (
+                        s.account_last4 == span.account_last4
+                        and s.period_start == span.period_start
+                        and len(s.pages) == len(span.pages)
+                    ):
+                        sig = header_span_signature(pdf, span.account_last4, span.period_start)
+                        cached = header_cache.get(sig)
+                        if cached is not None:
+                            async def header_from_cache(_prompt: str):
+                                return cached.account, cached.summary
+                            # extract_summary_from_html still wins inside
+                            # extract_statement when it returns non-None,
+                            # which is the common case. The cached header is
+                            # only consulted for spans we batched.
+                            return await extract_statement(
+                                span, bank_config=None,
+                                header_llm=header_from_cache,
+                                window_llm=_unused_window_llm,
+                                vision_repair_fn=None,
+                            )
+            return await original_extract_fn(span)
+
+        async def _unused_window_llm(_prompt: str):
+            # The HTML fast-path almost always supplies transactions; if it
+            # doesn't, return [] so reconciliation logs a delta rather than
+            # silently invoking a live LLM during a "batch" run.
+            return []
+
+        agent.extract_fn = cached_extract_fn  # type: ignore[assignment]
+
+        # Run extraction sequentially per PDF (sync over async via the same
+        # entry point that `bse extract` uses).
+        by_pdf_results: dict[str, list[dict]] = {}
+        for pdf in pdfs:
+            result = await agent.run(pdf)
+            by_pdf_results[pdf] = [s.model_dump(mode="json") for s in result.statements]
+
+        # Score against the etalon using the same logic as `run_eval`.
+        by_pdf_entries: dict[str, list[dict]] = {}
+        for r in rows:
+            by_pdf_entries.setdefault(r["pdf"], []).append(r)
+
+        statement_reports: list[dict] = []
+        for pdf, entries in by_pdf_entries.items():
+            extracted = by_pdf_results.get(pdf, [])
+            for entry in entries:
+                target = _find_target(
+                    extracted,
+                    account_last4=str(entry["account_last4"]),
+                    period_start=str(entry["period_start"]),
                 )
-                continue
-            try:
-                header_cache[sig] = _HeaderResponse.model_validate_json(res.content)
-            except Exception as ve:
-                logger.warning(
-                    "run_eval_via_batch invalid batch reply custom_id=%s err=%s",
-                    custom_id, ve,
-                )
+                statement_reports.append(_score_one(entry, target))
 
-    # Build a live agent and wrap its header_llm with a cache lookup. If
-    # the cache has a hit, the wrapper short-circuits the live call; on
-    # miss it falls through.
-    agent = make_live_agent(cache_dir=Path(".cache/ir"))
+        total = len(statement_reports)
+        balance_ok = sum(1 for r in statement_reports if r["balance_pass"])
+        field_diffs = [d for r in statement_reports for d in r["summary_diff"]
+                       if d["match"] is not None]
+        summary_score = (sum(1 for d in field_diffs if d["match"]) / len(field_diffs)
+                         if field_diffs else 0.0)
+        tx_count_match = sum(1 for r in statement_reports if r.get("tx_count_match"))
 
-    # Stash the cache on the agent so the per-statement closure can see
-    # it. We can't easily re-thread header_llm; instead we wrap
-    # `extract_fn` to inject a cached header when one matches.
-    from bse.extract_engine import HeaderResult, extract_statement
-    from bse.schemas import Statement
-
-    original_extract_fn = agent.extract_fn
-
-    async def cached_extract_fn(span) -> Statement:
-        # Match the span to a cached header by signature; iterate over
-        # all known signatures since the span's pdf isn't on the span
-        # object. Match on (account_last4, period_start).
-        for pdf, spans in spans_by_pdf.items():
-            for s in spans:
-                if s is span or (
-                    s.account_last4 == span.account_last4
-                    and s.period_start == span.period_start
-                    and len(s.pages) == len(span.pages)
-                ):
-                    sig = header_span_signature(pdf, span.account_last4, span.period_start)
-                    cached = header_cache.get(sig)
-                    if cached is not None:
-                        async def header_from_cache(_prompt: str):
-                            return cached.account, cached.summary
-                        # extract_summary_from_html still wins inside
-                        # extract_statement when it returns non-None,
-                        # which is the common case. The cached header is
-                        # only consulted for spans we batched.
-                        return await extract_statement(
-                            span, bank_config=None,
-                            header_llm=header_from_cache,
-                            window_llm=_unused_window_llm,
-                            vision_repair_fn=None,
-                        )
-        return await original_extract_fn(span)
-
-    async def _unused_window_llm(_prompt: str):
-        # The HTML fast-path almost always supplies transactions; if it
-        # doesn't, return [] so reconciliation logs a delta rather than
-        # silently invoking a live LLM during a "batch" run.
-        return []
-
-    agent.extract_fn = cached_extract_fn  # type: ignore[assignment]
-
-    # Run extraction sequentially per PDF (sync over async via the same
-    # entry point that `bse extract` uses). We can't reuse `live_extract`
-    # because it builds its own agent; replicate the relevant call here.
-    by_pdf_results: dict[str, list[dict]] = {}
-    for pdf in pdfs:
-        result = await agent.run(pdf)
-        by_pdf_results[pdf] = [s.model_dump(mode="json") for s in result.statements]
-
-    # Score against the etalon using the same logic as `run_eval`.
-    by_pdf_entries: dict[str, list[dict]] = {}
-    for r in rows:
-        by_pdf_entries.setdefault(r["pdf"], []).append(r)
-
-    statement_reports: list[dict] = []
-    for pdf, entries in by_pdf_entries.items():
-        extracted = by_pdf_results.get(pdf, [])
-        for entry in entries:
-            target = _find_target(
-                extracted,
-                account_last4=str(entry["account_last4"]),
-                period_start=str(entry["period_start"]),
-            )
-            statement_reports.append(_score_one(entry, target))
-
-    total = len(statement_reports)
-    balance_ok = sum(1 for r in statement_reports if r["balance_pass"])
-    field_diffs = [d for r in statement_reports for d in r["summary_diff"]
-                   if d["match"] is not None]
-    summary_score = (sum(1 for d in field_diffs if d["match"]) / len(field_diffs)
-                     if field_diffs else 0.0)
-    tx_count_match = sum(1 for r in statement_reports if r.get("tx_count_match"))
-
-    if disable_html_fastpath:
-        os.environ.pop("BSE_DISABLE_HTML_FASTPATH", None)
-
-    return {
-        "statements": statement_reports,
-        "aggregate": {
-            "balance_pass_rate": balance_ok / total if total else 0.0,
-            "summary_match_score": summary_score,
-            "tx_count_match_rate": tx_count_match / total if total else 0.0,
-            "n_statements": total,
-            "batch": True,
-        },
-    }
+        return {
+            "statements": statement_reports,
+            "aggregate": {
+                "balance_pass_rate": balance_ok / total if total else 0.0,
+                "summary_match_score": summary_score,
+                "tx_count_match_rate": tx_count_match / total if total else 0.0,
+                "n_statements": total,
+                "batch": True,
+            },
+        }

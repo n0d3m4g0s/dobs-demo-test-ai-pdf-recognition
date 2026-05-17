@@ -1,8 +1,15 @@
+import asyncio
+import os
 from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal
 
-from bse.eval import _build_header_jobs, compare_summary, run_eval, summary_match_score
+import pytest
+
+from bse.eval import (
+    _build_header_jobs, compare_summary, run_eval, run_eval_via_batch,
+    summary_match_score,
+)
 from bse.schemas import Summary
 
 
@@ -176,3 +183,27 @@ def test_run_eval_marks_missing_statement_as_unfound(tmp_path, monkeypatch):
     report = run_eval(etalon)
     assert report["aggregate"]["balance_pass_rate"] == 0.0
     assert report["statements"][0]["found"] is False
+
+
+def test_run_eval_via_batch_does_not_leak_env_var_on_raise(
+    tmp_path, monkeypatch,
+):
+    """BSE_DISABLE_HTML_FASTPATH must be popped even when the batch path
+    raises mid-flight. Spec invariant: 'try/finally so it doesn't leak
+    between runs'."""
+    etalon = tmp_path / "et.yaml"
+    etalon.write_text("- statement_id: 1\n  pdf: dummy.pdf\n")
+
+    class _Boom(RuntimeError):
+        pass
+
+    def fake_ingest(*a, **kw):
+        raise _Boom("simulated ingest crash")
+
+    monkeypatch.setattr("bse.ingest.ingest_document", fake_ingest)
+    monkeypatch.delenv("BSE_DISABLE_HTML_FASTPATH", raising=False)
+
+    with pytest.raises(_Boom):
+        asyncio.run(run_eval_via_batch(etalon, disable_html_fastpath=True))
+
+    assert "BSE_DISABLE_HTML_FASTPATH" not in os.environ
