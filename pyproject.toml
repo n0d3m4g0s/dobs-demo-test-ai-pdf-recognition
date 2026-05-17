@@ -30,6 +30,9 @@ dev = [
 [project.scripts]
 bse = "bse.cli:main"
 
+[tool.setuptools]
+packages = ["bse"]
+
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 markers = [
