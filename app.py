@@ -18,17 +18,28 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import tempfile
+import time
 from decimal import Decimal
 from pathlib import Path
 
 import pandas as pd
 import streamlit as st
 
+from bse._streaming import LogCollector, StreamingRun
 from bse.eval import run_eval
 from bse.orchestrator import make_live_agent
 
 RUNS_DIR = Path(".cache/runs")
+
+# Single process-wide log collector attached to the bse logger tree.
+# Keeps the last N records so UI re-renders can show recent activity.
+if "log_collector" not in st.session_state:
+    lc = LogCollector(maxlen=500, level=logging.INFO)
+    lc.attach("bse")
+    st.session_state["log_collector"] = lc
+LOG: LogCollector = st.session_state["log_collector"]
 
 
 st.set_page_config(page_title="Bank Statement Extractor", layout="wide")
@@ -157,6 +168,59 @@ def _render_pdf_preview(pdf_path: Path, stmt: dict, key: str) -> None:
     )
 
 
+def _render_live_logs(container, run_key: str) -> None:
+    """Render the tail of LogCollector inside `container` (overwrites)."""
+    records = LOG.records()
+    tail = records[-50:] if len(records) > 50 else records
+    container.code(
+        "\n".join(tail) if tail else "(no logs yet)",
+        language="log",
+    )
+
+
+def _stream_run(
+    key: str, label: str, coro_factory,
+):
+    """Manage a StreamingRun under a session-state key.
+
+    First click on the trigger button stores a fresh StreamingRun. While
+    it's in flight, the page rerenders every ~1s with live logs and a Stop
+    button. After it finishes the result/exception is kept in session
+    state so subsequent renders can read it.
+    """
+    run: StreamingRun | None = st.session_state.get(key)
+    placeholder_logs = st.empty()
+
+    if run is None:
+        if st.button(label, type="primary", key=f"start_{key}"):
+            LOG.clear()
+            st.session_state[key] = StreamingRun(coro_factory())
+            st.rerun()
+        return None
+
+    if not run.done:
+        col_a, col_b = st.columns([3, 1])
+        col_a.info(f"⏳ {label.lower()} in progress…")
+        if col_b.button("Stop", type="secondary", key=f"stop_{key}"):
+            run.cancel()
+            st.toast("Cancellation requested")
+        with st.expander("Live logs", expanded=True):
+            _render_live_logs(placeholder_logs, key)
+        # Auto-refresh so logs catch up without manual reload.
+        time.sleep(1.0)
+        st.rerun()
+        return None
+
+    # Finished: surface result or error and let caller read state.
+    if run.cancelled:
+        st.warning(f"{label} cancelled.")
+    elif run.exception is not None:
+        st.error(f"{label} failed: {type(run.exception).__name__}: {run.exception}")
+    with st.expander("Run logs", expanded=False):
+        _render_live_logs(placeholder_logs, key)
+    return run
+
+
 def _reprocess_row(pdf_path: Path, bbox: dict) -> dict | None:
     """Call into bse.extract_engine.reprocess_transaction synchronously."""
     from bse.extract_engine import reprocess_transaction
@@ -181,15 +245,43 @@ if uploaded is not None:
         tmp.write(uploaded.read())
         pdf_path = Path(tmp.name)
 
-    if st.button("Run extraction", type="primary"):
-        with st.spinner("Extracting…"):
-            agent = make_live_agent(cache_dir=Path(".cache/ir"))
-            result = asyncio.run(agent.run(pdf_path))
+    # Optional: pre-OCR'd text dump that skips the live GLM-OCR cascade.
+    # Format like Azure prebuilt-document export; see _parse_ocr_txt_pages
+    # in bse.ingest. No bbox coords on this path — Re-extract / PDF
+    # highlights will be inactive for those statements.
+    txt_uploaded = st.file_uploader(
+        "Optional: prepared OCR text file (.txt)",
+        type=["txt"],
+        key="ocr_txt_uploader",
+        help=(
+            "Если у вас уже есть готовый OCR-дамп выписки (например от "
+            "Azure prebuilt-document), приложите его сюда — pipeline "
+            "пропустит live GLM-OCR. Bbox координат на этом пути нет, так "
+            "что Re-extract row и подсветка в PDF недоступны."
+        ),
+    )
+    txt_path: Path | None = None
+    if txt_uploaded is not None:
+        with tempfile.NamedTemporaryFile(suffix=".txt", delete=False) as tmp_txt:
+            tmp_txt.write(txt_uploaded.read())
+            txt_path = Path(tmp_txt.name)
+
+    def _extract_coro():
+        agent = make_live_agent(cache_dir=Path(".cache/ir"))
+        return agent.run(pdf_path, txt_path=txt_path)
+
+    run = _stream_run("extract_run", "Run extraction", _extract_coro)
+    if run is not None and run.done and run.result is not None:
+        # Persist normalized results into session_state and drop the
+        # StreamingRun so a click of "Run extraction" again starts fresh.
+        result = run.result
         st.session_state["statements"] = [
             s.model_dump(mode="json") for s in result.statements
         ]
         st.session_state["document_md5"] = result.document_md5
         st.session_state["pdf_path"] = str(pdf_path)
+        del st.session_state["extract_run"]
+        st.rerun()
 
     statements = st.session_state.get("statements")
     pdf_path_str = st.session_state.get("pdf_path")
@@ -230,23 +322,49 @@ if uploaded is not None:
                         ["Transactions", "JSON", "Trace"],
                     )
                     with tab_tx:
-                        df = pd.DataFrame(stmt.get("transactions") or [])
+                        txs_list = stmt.get("transactions") or []
+                        df = pd.DataFrame(txs_list)
                         st.dataframe(df, use_container_width=True)
-                        st.markdown("**Re-extract a row via vision LLM**")
-                        for j, tx in enumerate(stmt.get("transactions") or []):
-                            bbox = tx.get("source_bbox")
-                            if not bbox:
-                                continue
-                            label = (
-                                f"Row {j + 1}: {tx.get('date')} "
-                                f"{tx.get('description', '')[:40]}"
+
+                        rows_with_bbox = sum(
+                            1 for t in txs_list if t.get("source_bbox")
+                        )
+                        if not txs_list:
+                            pass
+                        elif rows_with_bbox == 0:
+                            st.caption(
+                                "Re-extract row via vision LLM is unavailable "
+                                "for this statement — source bbox coordinates "
+                                "were not attached to any transaction "
+                                "(text-layer PDF without word coordinates "
+                                "or OCR region pairing failed)."
                             )
-                            if st.button(label, key=f"reproc_{i}_{j}"):
-                                new = _reprocess_row(pdf_path, bbox)
-                                if new is not None:
-                                    stmt["transactions"][j] = new
-                                    st.session_state["statements"] = statements
-                                    st.rerun()
+                        else:
+                            st.markdown(
+                                f"**Re-extract a row via vision LLM** "
+                                f"({rows_with_bbox}/{len(txs_list)} rows have "
+                                f"bbox coordinates)"
+                            )
+                            for j, tx in enumerate(txs_list):
+                                bbox = tx.get("source_bbox")
+                                if not bbox:
+                                    continue
+                                label = (
+                                    f"🔄 Row {j + 1}: {tx.get('date')} "
+                                    f"{(tx.get('description') or '')[:40]}"
+                                )
+                                if st.button(
+                                    label, key=f"reproc_{i}_{j}",
+                                    type="secondary",
+                                ):
+                                    with st.spinner(
+                                        f"Re-extracting row {j + 1}…",
+                                    ):
+                                        new = _reprocess_row(pdf_path, bbox)
+                                    if new is not None:
+                                        stmt["transactions"][j] = new
+                                        st.session_state["statements"] = statements
+                                        st.rerun()
                     with tab_json:
                         st.code(
                             json.dumps(stmt, indent=2, default=str),
@@ -260,18 +378,81 @@ if uploaded is not None:
 
 st.divider()
 st.subheader("Evaluation")
-etalon_path = st.text_input("Etalon YAML path", "data/ixonia_etalon.yaml")
+st.caption(
+    "Загрузите свой etalon YAML или укажите путь к серверному файлу. "
+    "Etalon — это список statement'ов с эталонными значениями account_last4, "
+    "period, summary; eval сверяет с ним результат экстракции."
+)
+
+etalon_tab_upload, etalon_tab_path = st.tabs(["Upload YAML", "Server path"])
+etalon_source: Path | None = None
+with etalon_tab_upload:
+    etalon_upload = st.file_uploader(
+        "Drop a *.yaml file",
+        type=["yaml", "yml"],
+        key="etalon_uploader",
+    )
+    if etalon_upload is not None:
+        # Persist uploaded YAML to a temp file so run_eval (which reads from
+        # disk) can consume it. Stored in session_state so a rerun without
+        # re-uploading still finds the file.
+        tmp_path = Path(tempfile.gettempdir()) / f"etalon_{etalon_upload.name}"
+        tmp_path.write_bytes(etalon_upload.read())
+        st.session_state["etalon_upload_path"] = str(tmp_path)
+    if "etalon_upload_path" in st.session_state:
+        etalon_source = Path(st.session_state["etalon_upload_path"])
+        st.caption(f"Using uploaded file: `{etalon_source}`")
+
+with etalon_tab_path:
+    etalon_path_str = st.text_input(
+        "Server-side path",
+        "data/ixonia_etalon.yaml",
+        key="etalon_path",
+    )
+    if etalon_path_str and not etalon_source:
+        etalon_source = Path(etalon_path_str)
+
+if etalon_source and etalon_source.exists():
+    try:
+        import yaml as _yaml
+        rows = _yaml.safe_load(etalon_source.read_text()) or []
+        if rows:
+            st.markdown(f"**Etalon preview** ({len(rows)} statement(s))")
+            # Flatten {summary: {...}} into top-level columns for readability.
+            flat_rows = []
+            for r in rows:
+                flat = {k: v for k, v in r.items() if k != "summary"}
+                if isinstance(r.get("summary"), dict):
+                    flat.update({f"summary.{k}": v for k, v in r["summary"].items()})
+                flat_rows.append(flat)
+            st.dataframe(
+                pd.DataFrame(flat_rows),
+                use_container_width=True,
+                hide_index=True,
+            )
+        else:
+            st.warning("Etalon file is empty.")
+    except Exception as exc:
+        st.error(f"Failed to parse etalon YAML: {exc}")
+elif etalon_source:
+    st.error(f"Etalon not found at: `{etalon_source}`")
+
 disable_html = st.checkbox(
     "Disable HTML fast-path (force full LLM extraction)",
     value=False,
 )
-if st.button("Run eval"):
-    p = Path(etalon_path)
-    if not p.exists():
-        st.error(f"Etalon not found: {p}")
-    else:
-        with st.spinner("Running eval…"):
-            report = run_eval(p, disable_html_fastpath=disable_html)
+
+if etalon_source and etalon_source.exists():
+    async def _eval_coro():
+        # run_eval is sync but spawns its own subprocesses for extract();
+        # wrap in a thread so cancel() works.
+        return await asyncio.to_thread(
+            run_eval, etalon_source, disable_html_fastpath=disable_html,
+        )
+
+    eval_run = _stream_run("eval_run", "Run eval", _eval_coro)
+    if eval_run is not None and eval_run.done and eval_run.result is not None:
+        report = eval_run.result
         agg = report["aggregate"]
         c1, c2, c3 = st.columns(3)
         c1.metric("Balance pass rate", f"{agg['balance_pass_rate']:.0%}")
@@ -281,3 +462,6 @@ if st.button("Run eval"):
             pd.DataFrame(report["statements"]),
             use_container_width=True,
         )
+        if st.button("Clear eval result", key="clear_eval"):
+            del st.session_state["eval_run"]
+            st.rerun()
