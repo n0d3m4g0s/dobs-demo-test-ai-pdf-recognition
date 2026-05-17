@@ -73,7 +73,7 @@ python -m bse eval <etalon.yaml>
 | `BSE_TEXT_MAX_CONCURRENCY` | `3` | concurrent GLM-4.6 calls (alias: `BSE_LLM_MAX_CONCURRENCY`) |
 | `BSE_VISION_MAX_CONCURRENCY` | `3` | concurrent vision calls (default подобран под `glm-4.6v-flashx` limit 3) |
 | `BSE_VISION_MODEL` | `glm-4.6v-flashx` | vision-модель для repair pass; FlashX в 7.5x дешевле полной `glm-4.6v` |
-| `BSE_TEXT_MODEL` | `glm-4.6` | text-модель для header/SLIDE LLM |
+| `BSE_TEXT_MODEL` | `glm-4.7-flashx` | text-модель для header/SLIDE/segmentation; ~8.6x дешевле `glm-4.6`. Поставьте `glm-4.6` для edge-кейсов где метрики просели |
 | `BSE_OCR_MAX_CONCURRENCY` | `2` | concurrent GLM-OCR calls |
 | `BSE_STATEMENT_CONCURRENCY` | `2` | параллельных statements в bundle eval |
 | `BSE_ZAI_MAX_RETRIES` | `3` | httpx-level retries в `ZaiClient` |

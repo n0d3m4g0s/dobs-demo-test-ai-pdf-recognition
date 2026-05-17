@@ -112,7 +112,11 @@ T = TypeVar("T", bound=BaseModel)
 class LLMClient:
     api_key: str
     base_url: str
-    text_model: str = "glm-4.6"
+    # glm-4.7-flashx: text-only, 128K context, function calling, response_format
+    # json_object. ~8.6x cheaper input / 5.5x cheaper output than glm-4.6
+    # ($0.07/$0.40 vs $0.60/$2.20 per 1M tokens). Concurrency limit 3.
+    # Override via BSE_TEXT_MODEL=glm-4.6 if metrics drop on edge cases.
+    text_model: str = "glm-4.7-flashx"
     # glm-4.6v-flashx: same 4.6V family (128K context, native tool calling),
     # 7.5x cheaper input / 2.25x cheaper output than glm-4.6v. Concurrency
     # limit 3 is enough for our use case (vision_repair runs at most once per
