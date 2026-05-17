@@ -67,8 +67,10 @@ python -m bse eval <etalon.yaml>
 | `ZAI_BASE_URL` | `https://api.z.ai/api/paas/v4` | endpoint Z.ai |
 | `ZAI_BATCH_MODEL` | unset | override модели для batch job body (см. known issue) |
 | `BSE_LLM_TIMEOUT_S` | `90` | общий таймаут одного LLM-вызова, секунды |
-| `BSE_WINDOW_TIMEOUT_S` | `180` | таймаут transactions fallback (SLIDE map-reduce); поднимите, если видите `ZaiError ... did not complete within 180.0s` |
-| `BSE_EXTRACT_TIMEOUT_S` | `1200` | внешний safety-net на весь `extract()` |
+| `BSE_WINDOW_TIMEOUT_S` | `300` | таймаут transactions fallback (SLIDE map-reduce); поднимите, если видите `ZaiError ... did not complete within Xs` |
+| `BSE_STATEMENT_TIMEOUT_S` | `600` | потолок на extraction одного statement; превышение -> sentinel с reconciliation.ok=False, остальные statements bundle продолжают |
+| `BSE_EXTRACT_TIMEOUT_S` | `3600` | внешний safety-net на весь `extract()` (cold-cache bundle на 100+ страниц с OCR cascade) |
+| `BSE_ZAI_5XX_RETRIES` | `5` | число exp-backoff попыток (1/2/4/8/16s) на `APIInternalError` (500) и `APITimeoutError`; rate-limit и validation имеют свои отдельные политики |
 | `BSE_TEXT_MAX_CONCURRENCY` | `3` | concurrent GLM-4.6 calls (alias: `BSE_LLM_MAX_CONCURRENCY`) |
 | `BSE_VISION_MAX_CONCURRENCY` | `10` | concurrent GLM-4.6V calls |
 | `BSE_OCR_MAX_CONCURRENCY` | `2` | concurrent GLM-OCR calls |

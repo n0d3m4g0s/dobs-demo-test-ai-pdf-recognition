@@ -13,7 +13,7 @@ __version__ = "0.1.0"
 # Global ceiling for extract(). A stuck LLM call shouldn't hang forever;
 # per-LLM-call timeouts in bse.llm.structured_complete are the first line
 # of defense, this is the outer safety net.
-EXTRACT_TIMEOUT_S = float(os.environ.get("BSE_EXTRACT_TIMEOUT_S", "1200"))
+EXTRACT_TIMEOUT_S = float(os.environ.get("BSE_EXTRACT_TIMEOUT_S", "3600"))
 
 # Configure root logging for the package when imported directly (CLI / scripts).
 # Tests and apps can override their own handlers; we only attach one if the

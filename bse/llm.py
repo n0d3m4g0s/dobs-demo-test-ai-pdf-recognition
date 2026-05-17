@@ -48,7 +48,7 @@ LLM_CALL_TIMEOUT_S = float(os.environ.get("BSE_LLM_TIMEOUT_S", "90"))
 # Transaction) is longer to generate than other text calls. Live runs
 # regularly hit the 90s ceiling and lose transactions. Override with
 # BSE_WINDOW_TIMEOUT_S.
-WINDOW_TIMEOUT_S = float(os.environ.get("BSE_WINDOW_TIMEOUT_S", "180"))
+WINDOW_TIMEOUT_S = float(os.environ.get("BSE_WINDOW_TIMEOUT_S", "300"))
 
 # Per-model concurrency caps from Z.ai's rate-limit dashboard (May 2026):
 #   GLM-4.6        : 3 concurrent
