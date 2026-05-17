@@ -106,15 +106,17 @@ def _totals_check_df(stmt: dict) -> pd.DataFrame:
                 "Delta": _badge(sum_wdr - summary_wdr),
             },
             {
+                # All values stringified so Arrow doesn't see a mixed int/str
+                # column ("Expected bytes, got int" otherwise).
                 "Metric": "# Deposits",
-                "Summary": summary_dep_n,
-                "Σ transactions": n_dep,
+                "Summary": str(summary_dep_n),
+                "Σ transactions": str(n_dep),
                 "Delta": _int_badge(n_dep - summary_dep_n),
             },
             {
                 "Metric": "# Withdrawals",
-                "Summary": summary_wdr_n,
-                "Σ transactions": n_wdr,
+                "Summary": str(summary_wdr_n),
+                "Σ transactions": str(n_wdr),
                 "Delta": _int_badge(n_wdr - summary_wdr_n),
             },
         ]
@@ -294,87 +296,134 @@ if uploaded is not None:
             period = account.get("period", {})
             recon = stmt.get("reconciliation", {})
 
+            # Все expanders по умолчанию свёрнуты: с 10 statement'ами в bundle
+                # одновременный рендер 10 pdf_viewer + 10 transactions tables
+                # (1600+ строк суммарно) кладёт WebSocket (keepalive ping
+                # timeout, AssertionError в websockets.drain). Открываются
+                # по клику пользователя — только тогда грузится тяжёлый
+                # контент.
+            recon_status = "✓" if recon.get("ok") else "✗"
             with st.expander(
-                f"Statement {i}: account {account.get('account_last4') or '?'} • "
-                f"{period.get('start')} → {period.get('end')}",
-                expanded=(i == 1),
+                f"{recon_status} Statement {i}: "
+                f"account {account.get('account_last4') or '?'} • "
+                f"{period.get('start')} → {period.get('end')} • "
+                f"{len(stmt.get('transactions') or [])} txs",
+                expanded=False,
             ):
-                left, right = st.columns([1, 1])
-                with left:
-                    _render_pdf_preview(pdf_path, stmt, key=f"s{i}")
-                with right:
-                    badge = (
-                        "✓ Balanced"
-                        if recon.get("ok")
-                        else f"✗ Off by {recon.get('delta')}"
-                    )
-                    m1, m2 = st.columns(2)
-                    m1.metric("Reconciliation", badge)
-                    m2.metric("Transactions", len(stmt.get("transactions") or []))
+                badge = (
+                    "✓ Balanced"
+                    if recon.get("ok")
+                    else f"✗ Off by {recon.get('delta')}"
+                )
+                m1, m2, m3 = st.columns(3)
+                m1.metric("Reconciliation", badge)
+                m2.metric("Transactions", len(stmt.get("transactions") or []))
+                # На сколько bbox удалось привязать (для понимания доступности
+                # Re-extract / подсветки).
+                rows_with_bbox = sum(
+                    1 for t in (stmt.get("transactions") or [])
+                    if t.get("source_bbox")
+                )
+                total_txs = len(stmt.get("transactions") or [])
+                m3.metric(
+                    "Rows with bbox",
+                    f"{rows_with_bbox}/{total_txs}" if total_txs else "0/0",
+                )
 
-                    st.subheader("Sum-of-transactions vs Summary")
-                    st.dataframe(
-                        _totals_check_df(stmt),
-                        hide_index=True, use_container_width=True,
-                    )
+                st.markdown("**Sum-of-transactions vs Summary**")
+                st.dataframe(
+                    _totals_check_df(stmt),
+                    hide_index=True, use_container_width=True,
+                )
 
-                    tab_tx, tab_json, tab_trace = st.tabs(
-                        ["Transactions", "JSON", "Trace"],
-                    )
-                    with tab_tx:
-                        txs_list = stmt.get("transactions") or []
-                        df = pd.DataFrame(txs_list)
-                        st.dataframe(df, use_container_width=True)
+                tab_tx, tab_pdf, tab_json, tab_trace = st.tabs(
+                    ["Transactions", "PDF preview", "JSON", "Trace"],
+                )
+                with tab_tx:
+                    txs_list = stmt.get("transactions") or []
+                    df = pd.DataFrame(txs_list)
+                    # Конвертация всех Decimal-полей в строки —
+                    # Arrow не умеет переваривать смешанные типы.
+                    for col in df.columns:
+                        if df[col].dtype == object:
+                            df[col] = df[col].astype(str)
+                    st.dataframe(df, use_container_width=True)
 
-                        rows_with_bbox = sum(
-                            1 for t in txs_list if t.get("source_bbox")
+                    if not txs_list:
+                        pass
+                    elif rows_with_bbox == 0:
+                        st.caption(
+                            "Re-extract row via vision LLM is unavailable "
+                            "for this statement — source bbox coordinates "
+                            "were not attached to any transaction "
+                            "(text-layer PDF without word coordinates "
+                            "or OCR region pairing failed)."
                         )
-                        if not txs_list:
-                            pass
-                        elif rows_with_bbox == 0:
-                            st.caption(
-                                "Re-extract row via vision LLM is unavailable "
-                                "for this statement — source bbox coordinates "
-                                "were not attached to any transaction "
-                                "(text-layer PDF without word coordinates "
-                                "or OCR region pairing failed)."
+                    else:
+                        st.markdown(
+                            f"**Re-extract a row via vision LLM** "
+                            f"({rows_with_bbox}/{total_txs} rows have "
+                            f"bbox coordinates)"
+                        )
+                        for j, tx in enumerate(txs_list):
+                            bbox = tx.get("source_bbox")
+                            if not bbox:
+                                continue
+                            label = (
+                                f"🔄 Row {j + 1}: {tx.get('date')} "
+                                f"{(tx.get('description') or '')[:40]}"
                             )
-                        else:
-                            st.markdown(
-                                f"**Re-extract a row via vision LLM** "
-                                f"({rows_with_bbox}/{len(txs_list)} rows have "
-                                f"bbox coordinates)"
-                            )
-                            for j, tx in enumerate(txs_list):
-                                bbox = tx.get("source_bbox")
-                                if not bbox:
-                                    continue
-                                label = (
-                                    f"🔄 Row {j + 1}: {tx.get('date')} "
-                                    f"{(tx.get('description') or '')[:40]}"
-                                )
-                                if st.button(
-                                    label, key=f"reproc_{i}_{j}",
-                                    type="secondary",
+                            if st.button(
+                                label, key=f"reproc_{i}_{j}",
+                                type="secondary",
+                            ):
+                                with st.spinner(
+                                    f"Re-extracting row {j + 1}…",
                                 ):
-                                    with st.spinner(
-                                        f"Re-extracting row {j + 1}…",
-                                    ):
-                                        new = _reprocess_row(pdf_path, bbox)
-                                    if new is not None:
-                                        stmt["transactions"][j] = new
-                                        st.session_state["statements"] = statements
-                                        st.rerun()
-                    with tab_json:
-                        st.code(
-                            json.dumps(stmt, indent=2, default=str),
-                            language="json",
+                                    new = _reprocess_row(pdf_path, bbox)
+                                if new is not None:
+                                    stmt["transactions"][j] = new
+                                    st.session_state["statements"] = statements
+                                    st.rerun()
+                with tab_pdf:
+                    # PDF preview грузит весь PDF в base64 в DOM —
+                    # рендерим только по явному запросу. Иначе bundle
+                    # из 10 statement'ов = 10× ~75 MB через WebSocket
+                    # = keepalive ping fail.
+                    show_key = f"show_pdf_{i}"
+                    if not st.session_state.get(show_key):
+                        st.caption(
+                            "PDF preview не показан автоматически "
+                            "(весь файл загружается в DOM). Нажмите "
+                            "кнопку чтобы показать."
                         )
-                    with tab_trace:
-                        if doc_md5:
-                            _render_trace(doc_md5)
-                        else:
-                            st.info("No document md5 on the result -- trace unavailable.")
+                        if st.button(
+                            "Show PDF preview",
+                            key=f"btn_show_pdf_{i}",
+                        ):
+                            st.session_state[show_key] = True
+                            st.rerun()
+                    else:
+                        _render_pdf_preview(pdf_path, stmt, key=f"s{i}")
+                        if st.button(
+                            "Hide PDF preview",
+                            key=f"btn_hide_pdf_{i}",
+                        ):
+                            st.session_state[show_key] = False
+                            st.rerun()
+                with tab_json:
+                    st.code(
+                        json.dumps(stmt, indent=2, default=str),
+                        language="json",
+                    )
+                with tab_trace:
+                    if doc_md5:
+                        _render_trace(doc_md5)
+                    else:
+                        st.info(
+                            "No document md5 on the result — "
+                            "trace unavailable."
+                        )
 
 st.divider()
 st.subheader("Evaluation")
