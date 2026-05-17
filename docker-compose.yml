@@ -27,6 +27,18 @@ services:
       - "traefik.http.routers.dobs-bse.entrypoints=websecure"
       - "traefik.http.routers.dobs-bse.tls.certresolver=letsencrypt"
       - "traefik.http.services.dobs-bse.loadbalancer.server.port=8501"
+      # 56MB+ PDF uploads из Streamlit идут чанками через PUT /_stcore/upload_file.
+      # Без буферизации Traefik отдаёт upstream'у chunked body, и медленный клиент
+      # на стороне браузера легко превышает любой косвенный timeout / chunk-window.
+      # Buffering middleware копит body целиком в Traefik до 600 MB (диск, не RAM:
+      # memRequestBodyBytes ограничивает RAM-буфер 10 MB) и только потом
+      # отправляет на backend в один присест. Также retryExpression=true позволяет
+      # повторить запрос если backend оборвал соединение по своей инициативе.
+      - "traefik.http.middlewares.dobs-bse-buffer.buffering.maxRequestBodyBytes=629145600"
+      - "traefik.http.middlewares.dobs-bse-buffer.buffering.memRequestBodyBytes=10485760"
+      - "traefik.http.middlewares.dobs-bse-buffer.buffering.maxResponseBodyBytes=629145600"
+      - "traefik.http.middlewares.dobs-bse-buffer.buffering.memResponseBodyBytes=10485760"
+      - "traefik.http.routers.dobs-bse.middlewares=dobs-bse-buffer"
     command:
       - /bin/bash
       - -c
