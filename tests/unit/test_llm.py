@@ -330,3 +330,72 @@ async def test_structured_complete_5xx_exhausts_after_5_retries(monkeypatch):
         )
     # 5 retries means 1 initial + 5 retries = 6 total attempts
     assert call_count["n"] == 6
+
+
+def test_strip_fences_handles_glm_special_tokens():
+    """GLM-4.5V / 4.6V иногда оборачивают output в <|begin_of_box|>...<|end_of_box|>
+    несмотря на инструкцию вернуть голый JSON. Также бывает prose до/после.
+    _strip_fences должен извлекать JSON object из любого этого.
+    """
+    from bse.llm import _strip_fences
+
+    # Plain JSON: passes through
+    assert _strip_fences('{"x": 42}') == '{"x": 42}'
+    # Markdown fence (existing behavior)
+    assert _strip_fences('```json\n{"x": 42}\n```') == '{"x": 42}'
+    # GLM special tokens
+    assert _strip_fences('<|begin_of_box|>{"x": 42}<|end_of_box|>') == '{"x": 42}'
+    # Special tokens with whitespace
+    assert _strip_fences('<|begin_of_box|>\n{"x": 42}\n<|end_of_box|>') == '{"x": 42}'
+    # Prose before/after JSON
+    assert _strip_fences('Here is the result:\n{"x": 42}\n\nDone.') == '{"x": 42}'
+    # Combined: tokens + prose
+    s = 'thinking...\n<|begin_of_box|>\n{"x": 42, "y": [1, 2]}\n<|end_of_box|>'
+    assert _strip_fences(s) == '{"x": 42, "y": [1, 2]}'
+
+
+@pytest.mark.asyncio
+async def test_structured_complete_omits_response_format_for_vision(monkeypatch):
+    """Z.ai vision endpoints (glm-4.6v/4.6v-flashx/4.6v-flash/4.5v/5v-turbo)
+    возвращают 500 если передать response_format. Параметр документирован
+    только для text моделей. structured_complete должен detect vision-модель
+    по имени и не передавать response_format в wrapper.complete.
+    """
+    from bse.llm import structured_complete, ZaiAsyncWrapper
+    from types import SimpleNamespace
+
+    class _Resp(BaseModel):
+        x: int
+
+    captured = {}
+
+    async def fake_complete(**kwargs):
+        captured.update(kwargs)
+        msg = SimpleNamespace(content='{"x": 7}')
+        choice = SimpleNamespace(message=msg)
+        usage = SimpleNamespace(prompt_tokens=10, completion_tokens=5)
+        return SimpleNamespace(choices=[choice], usage=usage)
+
+    wrapper = ZaiAsyncWrapper(client=None)
+    monkeypatch.setattr(wrapper, "complete", fake_complete)
+
+    # Vision call: response_format should be None
+    obj, _ = await structured_complete(
+        wrapper, response_model=_Resp,
+        messages=[{"role": "user", "content": "x"}],
+        model="glm-4.6v-flashx",
+    )
+    assert obj.x == 7
+    assert captured.get("response_format") is None, (
+        f"vision call must not pass response_format, got {captured.get('response_format')}"
+    )
+
+    # Text call: response_format stays {"type": "json_object"}
+    captured.clear()
+    obj, _ = await structured_complete(
+        wrapper, response_model=_Resp,
+        messages=[{"role": "user", "content": "x"}],
+        model="glm-4.6",
+    )
+    assert obj.x == 7
+    assert captured.get("response_format") == {"type": "json_object"}

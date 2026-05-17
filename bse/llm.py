@@ -272,14 +272,62 @@ def _schema_hint(model: type[BaseModel]) -> str:
 
 
 def _strip_fences(s: str) -> str:
-    """Defensive: some models wrap JSON in ```json ... ``` despite instructions."""
+    """Extract a JSON object from a model reply that may have wrappers.
+
+    Three patterns seen in the wild:
+    1. Markdown fences: ```json ... ``` (any model)
+    2. GLM special tokens: <|begin_of_box|> ... <|end_of_box|> (4.5V / 4.6V
+       vision models, even when asked to return raw JSON)
+    3. Prose around the JSON: "Here is the result: {...}. Done." (any model
+       that lacks response_format=json_object enforcement -- e.g. vision
+       endpoints where response_format is unsupported)
+
+    Strategy: drop fence/token wrappers first, then if leftover starts with
+    non-JSON prose, find the first '{' and the matching last '}'. This keeps
+    plain-JSON inputs untouched and only kicks in when wrappers are present.
+    """
     s = s.strip()
     if s.startswith("```"):
-        # Drop opening fence (optionally with language tag) and trailing fence.
         s = s.split("\n", 1)[1] if "\n" in s else s[3:]
         if s.endswith("```"):
             s = s[:-3]
+        s = s.strip()
+    # GLM-V models wrap output in <|begin_of_box|>...<|end_of_box|> tokens.
+    s = s.replace("<|begin_of_box|>", "").replace("<|end_of_box|>", "").strip()
+    # Find a balanced JSON object inside arbitrary text (prose before/after).
+    if not s.startswith("{"):
+        start = s.find("{")
+        if start >= 0:
+            s = s[start:]
+    if s.startswith("{") and not s.endswith("}"):
+        end = s.rfind("}")
+        if end >= 0:
+            s = s[: end + 1]
     return s.strip()
+
+
+# Z.ai vision endpoints reject response_format=json_object (documented only
+# for ChatCompletionTextRequest; ChatCompletionVisionRequest has no such
+# field). Passing it returns 500 Internal Server Error from /async/chat/
+# completions. Detect vision models by name so we don't poison the call.
+_VISION_MARKERS = ("v", "vision")
+
+
+def _is_vision_model(model: str) -> bool:
+    """True for vision-capable GLM models like glm-4.6v, glm-4.6v-flashx,
+    glm-4.6v-flash, glm-4.5v, glm-5v-turbo. Matches any GLM model whose
+    version segment ends with 'v' (e.g. '4.6v', '5v') or contains 'vision'.
+    """
+    m = model.lower()
+    if "vision" in m:
+        return True
+    # glm-X.Yv[-suffix]: split by '-', look at the version segment for trailing v
+    parts = m.split("-")
+    for p in parts:
+        # version segment: contains digits and ends with 'v'
+        if any(c.isdigit() for c in p) and p.endswith("v"):
+            return True
+    return False
 
 
 async def structured_complete(
@@ -329,13 +377,17 @@ async def structured_complete(
     attempt = 0
     rate_limit_attempt = 0
     server_error_attempt = 0
+    # Vision endpoints reject response_format=json_object (see _is_vision_model
+    # docstring). Send None for vision; _strip_fences + ValidationError retry
+    # handle non-JSON wrapping.
+    _response_format = None if _is_vision_model(model) else {"type": "json_object"}
     while attempt <= max_retries:
         try:
             async with sem:
                 completion = await asyncio.wait_for(
                     wrapper.complete(
                         model=model, messages=convo,
-                        response_format={"type": "json_object"},
+                        response_format=_response_format,
                         timeout_s=timeout_s, extra=extra,
                     ),
                     timeout=timeout_s + 5.0,
