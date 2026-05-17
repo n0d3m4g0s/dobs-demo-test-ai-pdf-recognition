@@ -244,8 +244,13 @@ def make_live_agent(cache_dir: Path | None = None) -> StatementExtractionAgent:
             ]},
         ]
         result, _ = await structured_vision_complete(
-            client.zai(), response_model=_VisionPageResult,
+            client.zai_vision(), response_model=_VisionPageResult,
             messages=messages, model=client.vision_model,
+            # Vision generation on full PDF pages is slower than text:
+            # observed ~14s alone, but in-bundle (parallel text load) can
+            # spike well past 90s default. 180s matches WINDOW_TIMEOUT_S
+            # which is also a longer-output path.
+            timeout_s=WINDOW_TIMEOUT_S,
         )
         return result
 

@@ -124,6 +124,13 @@ class LLMClient:
     vision_model: str = "glm-4.6v-flashx"
     ocr_model: str = "glm-ocr"
     _zai: ZaiClient | None = field(default=None, repr=False)
+    # Separate sync client for vision calls. Avoids contention with the main
+    # client's connection pool, which is busy with async-completion polling
+    # (multiple concurrent text statements polling /async-result every ~1-4s).
+    # Without isolation, a sync vision POST queued behind those polls can
+    # block indefinitely. Both clients share api_key/base_url; only the
+    # underlying httpx connection pool is independent.
+    _zai_vision: ZaiClient | None = field(default=None, repr=False)
 
     @classmethod
     def from_env(cls) -> "LLMClient":
@@ -151,6 +158,22 @@ class LLMClient:
                 max_retries=int(os.environ.get("BSE_ZAI_MAX_RETRIES", "3")),
             )
         return self._zai
+
+    def zai_vision(self) -> ZaiClient:
+        """Lazy, cached ZaiClient dedicated to vision calls.
+
+        Vision goes through sync chat.completions.create (the async endpoint
+        rejects vision models). When the main client is busy polling text
+        async-completion results, a sync vision POST sharing its connection
+        pool can stall for the full request timeout. Isolating vision in its
+        own client keeps the path independent.
+        """
+        if self._zai_vision is None:
+            self._zai_vision = ZaiClient(
+                api_key=self.api_key, base_url=self.base_url,
+                max_retries=int(os.environ.get("BSE_ZAI_MAX_RETRIES", "3")),
+            )
+        return self._zai_vision
 
     def wrapper(self) -> "ZaiAsyncWrapper":
         return ZaiAsyncWrapper(client=self.zai())
