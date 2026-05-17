@@ -617,3 +617,71 @@ async def test_extract_statement_preserves_partial_on_unexpected_retry_exception
     # Account fields propagated from span
     assert stmt.account.account_last4 == "0001"
     assert stmt.account.bank == "TestBank"
+
+
+@pytest.mark.asyncio
+async def test_reprocess_transaction_crops_bbox_and_returns_validated_tx(
+    tmp_path: Path, monkeypatch,
+):
+    """reprocess_transaction:
+    1. opens the PDF at the right page,
+    2. calls structured_vision_complete with a vision message,
+    3. returns the validated Transaction; falls back to attaching bbox if absent.
+    """
+    import json as _json
+
+    from reportlab.pdfgen import canvas
+
+    from bse import extract_engine as ee
+    from bse.schemas import Transaction
+
+    p = tmp_path / "row.pdf"
+    c = canvas.Canvas(str(p))
+    c.drawString(72, 720, "Apr 01 PAY 100.00 600.00")
+    c.showPage()
+    c.save()
+
+    captured: dict = {}
+
+    class _StubUsage:
+        pass
+
+    async def fake_vision(
+        zai_client, *, response_model, messages, model, timeout_s,
+    ):
+        captured["model"] = model
+        captured["timeout_s"] = timeout_s
+        captured["messages"] = messages
+        payload = {"transaction": {
+            "date": "2025-04-01",
+            "description": "PAY",
+            "deposit": "100.00",
+            "withdrawal": None,
+            "running_balance": "600.00",
+        }}
+        return (
+            response_model.model_validate(_json.loads(_json.dumps(payload))),
+            _StubUsage(),
+        )
+
+    monkeypatch.setattr(ee, "structured_vision_complete", fake_vision)
+
+    class _StubLLM:
+        vision_model = "glm-4.6v-flashx"
+
+        def zai_vision(self):
+            return object()
+
+    bbox = {"page": 1, "x": 70.0, "y": 710.0, "w": 200.0, "h": 16.0}
+    out = await ee.reprocess_transaction(pdf_path=p, bbox=bbox, llm=_StubLLM())
+
+    assert isinstance(out, Transaction)
+    assert out.deposit == Decimal("100.00")
+    assert out.running_balance == Decimal("600.00")
+    assert out.source_bbox is not None
+    assert out.source_bbox.page == 1
+
+    assert captured["model"] == "glm-4.6v-flashx"
+    parts = captured["messages"][0]["content"]
+    assert any(p.get("type") == "image_url" for p in parts)
+    assert any(p.get("type") == "text" for p in parts)

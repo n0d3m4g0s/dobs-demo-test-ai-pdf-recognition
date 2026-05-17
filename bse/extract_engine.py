@@ -15,6 +15,12 @@ from typing import Protocol
 
 from bs4 import BeautifulSoup
 from pydantic import ValidationError
+
+# structured_vision_complete is imported at module level so test monkeypatch
+# can substitute the live API call. (reprocess_transaction passes it through;
+# extract_statement calls it indirectly via vision_repair_fn.)
+from bse.llm import WINDOW_TIMEOUT_S as _WINDOW_TIMEOUT_S  # noqa: F401
+from bse.llm import structured_vision_complete  # noqa: F401
 from zai.core._errors import (
     APIInternalError,
     APIReachLimitError,
@@ -945,3 +951,85 @@ def find_first_balance_break(
             return i
         prev = t.running_balance
     return None
+
+
+# --- Reprocess a single transaction row via vision LLM ---------------------
+# Used by the Streamlit "Re-extract row" button when the user spots a row
+# that looks wrong in the extracted table. The vision LLM gets only the
+# cropped pixmap of that row, so the prompt can be aggressive about a
+# single-row contract without confusing the model with surrounding context.
+
+from pydantic import BaseModel as _BaseModel  # noqa: E402  (kept near use site)
+
+
+class _SingleTxResponse(_BaseModel):
+    transaction: Transaction
+
+
+async def reprocess_transaction(
+    *,
+    pdf_path,
+    bbox: dict,
+    llm,
+) -> Transaction:
+    """Re-extract a single transaction by cropping its bbox at 200 DPI and
+    asking the vision LLM for the structured row.
+
+    bbox is the plain dict serialized from `Transaction.source_bbox`
+    (page/x/y/w/h, all numeric). A small 5px margin is added on every side
+    so descenders / left-edge dollar signs aren't cropped off.
+
+    Returns a fresh Transaction validated through the Pydantic model.
+    Raises on validation failure after structured_vision_complete's retry
+    policy is exhausted -- caller (UI) surfaces that to the user.
+    """
+    import base64
+
+    import pymupdf
+
+    pdf_path = str(pdf_path)
+    page_number = int(bbox["page"])
+    x, y = float(bbox["x"]), float(bbox["y"])
+    w, h = float(bbox["w"]), float(bbox["h"])
+
+    doc = pymupdf.open(pdf_path)
+    try:
+        page = doc[page_number - 1]
+        rect = pymupdf.Rect(
+            max(0.0, x - 5.0),
+            max(0.0, y - 5.0),
+            x + w + 5.0,
+            y + h + 5.0,
+        )
+        pix = page.get_pixmap(dpi=200, clip=rect)
+        png = pix.tobytes("png")
+    finally:
+        doc.close()
+
+    data_url = f"data:image/png;base64,{base64.b64encode(png).decode()}"
+    messages = [{
+        "role": "user",
+        "content": [
+            {"type": "image_url", "image_url": {"url": data_url}},
+            {"type": "text", "text": (
+                "This image shows a single row from a bank statement transactions table. "
+                "Return a JSON object with field `transaction` containing: "
+                "date (ISO YYYY-MM-DD), description, deposit (number or null), "
+                "withdrawal (number or null), running_balance (number or null). "
+                "Use null when a field is not present in the row; do not invent values."
+            )},
+        ],
+    }]
+    result, _usage = await structured_vision_complete(
+        llm.zai_vision(),
+        response_model=_SingleTxResponse,
+        messages=messages,
+        model=llm.vision_model,
+        timeout_s=_WINDOW_TIMEOUT_S,
+    )
+    tx = result.transaction
+    if tx.source_bbox is None:
+        tx = tx.model_copy(update={"source_bbox": BBox(
+            page=page_number, x=x, y=y, w=w, h=h,
+        )})
+    return tx
