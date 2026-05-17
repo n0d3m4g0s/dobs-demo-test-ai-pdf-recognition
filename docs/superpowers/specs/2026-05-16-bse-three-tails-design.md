@@ -165,16 +165,22 @@ Hypothesis C: нет тестов.
 - `pytest -q` зелёный (89 baseline + новые).
 - Повторный repro после фикса: elapsed < timeout; autodiscover возвращает не-None config либо явно None по confidence.
 
-### Observations (заполняется на Phase 2.1)
+### Observations (Phase 2.1, 2026-05-17, Ixonia page 0)
 
 ```
-prompt_chars=...
-elapsed_total_s=...
-terminal_status=...
-input_tokens=...
-output_tokens=...
-chosen_hypothesis=...
+prompt_chars=2867
+elapsed_total_s=83.4
+terminal_status=SUCCESS
+input_tokens=1060
+output_tokens=3438
+chosen_hypothesis=не повторилось (known issue, без кода)
 ```
+
+Прогон: `BSE_LOG_LEVEL=INFO python -m bse extract /tmp/ixonia_page0.pdf` с временно отключённым `configs/banks/ixonia.yaml`. Лог: `/tmp/autodiscover_telemetry.log`.
+
+По таблице Phase 2.2 `prompt_chars <= 8000` и `elapsed < 90s` -> "не повторилось". `BankConfigCandidate` отработал штатно за 83.4s и вернул валидный config с правильным bank_name + period_anchors.
+
+Побочное наблюдение (не относится к Phase 2): тот же run потом упёрся в `LLM_CALL_TIMEOUT_S=90.0s` на `structured_complete` со `schema=_WindowResponse` (transactions fallback, `prompt_chars=4212`, elapsed=91.7s, ZaiError "async chat task ... did not complete within 90.0s"). То есть 90s budget оказался тесным не для autodiscover, а для window-extract пути. Фиксируется здесь как заметка; отдельный task на расширение `LLM_CALL_TIMEOUT_S` или вынос window-таймаута не открывается в рамках текущей спеки.
 
 ---
 
