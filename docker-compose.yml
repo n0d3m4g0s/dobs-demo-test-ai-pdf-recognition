@@ -1,0 +1,47 @@
+services:
+  app:
+    image: python:3.12-slim
+    container_name: dobs-bse-demo
+    restart: unless-stopped
+    working_dir: /app
+    env_file:
+      - .env
+    environment:
+      STREAMLIT_SERVER_ADDRESS: "0.0.0.0"
+      STREAMLIT_SERVER_PORT: "8501"
+      STREAMLIT_SERVER_HEADLESS: "true"
+      STREAMLIT_SERVER_FILE_WATCHER_TYPE: "none"
+      STREAMLIT_SERVER_ENABLE_X_S_R_F_PROTECTION: "true"
+      STREAMLIT_BROWSER_GATHER_USAGE_STATS: "false"
+      STREAMLIT_SERVER_MAX_UPLOAD_SIZE: "500"
+      BSE_LOG_LEVEL: "INFO"
+    volumes:
+      - .:/app:rw
+      - venv:/opt/venv
+      - cache:/app/.cache
+    networks:
+      - traefik_network
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.dobs-bse.rule=Host(`dobs-bank-statements-demo.app.n0d3.tech`)"
+      - "traefik.http.routers.dobs-bse.entrypoints=websecure"
+      - "traefik.http.routers.dobs-bse.tls.certresolver=letsencrypt"
+      - "traefik.http.services.dobs-bse.loadbalancer.server.port=8501"
+    command:
+      - /bin/bash
+      - -c
+      - |
+        set -e
+        export PATH=/opt/venv/bin:$$PATH
+        if [ ! -x /opt/venv/bin/python ]; then
+          python -m venv /opt/venv
+          /opt/venv/bin/pip install --upgrade pip
+        fi
+        /opt/venv/bin/pip install -e . 2>&1 | tail -5
+        exec /opt/venv/bin/streamlit run app.py
+volumes:
+  venv:
+  cache:
+networks:
+  traefik_network:
+    external: true
